@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <random>
@@ -32,6 +34,11 @@ int NormalizationFactor = 195;
 int NnueEvalScale = 100;
 int HalfmoveScaleMax = 200;
 int Contempt = 0;
+int AttackBonus = 0;
+int SacrificeBias = 0;
+int ChaosMultiPV = 1;
+int ChaosMargin = 0;
+int ChaosTemp = 0;
 
 std::array<int, 7> SeeValues{0, 100, 460, 465, 680, 1300, 10000};
 std::array<int, 7> MaterialValues{0, 105, 320, 330, 520, 950, 10000};
@@ -43,6 +50,8 @@ int CorrDeltaMax = 256;
 int CorrCont1EvalPct = 75;
 int CorrCont2EvalPct = 50;
 int CorrCont2UpdPct = 75;
+int CorrMajorEvalPct = 60;
+int CorrMinorEvalPct = 60;
 
 int HistBonus = 251;
 int HistMax = 2425;
@@ -69,8 +78,8 @@ int QSearchCapSeeMargin = -15;
 int MainCapSeeMargin = -107;
 
 int NMPMinDepth = 1;
-int NMPBase = 5;
-int NMPDepthDiv = 9;
+int NMPBase = 4;
+int NMPDepthDiv = 4;
 int NMPEvalDiv = 209;
 int NMPEvalMaxRed = 3;
 int NMPVerifyDepth = 12;
@@ -90,20 +99,20 @@ int ProbCutMinDepth = 5;
 int ProbCutTtDepthMargin = 4;
 int ProbCutReduction = 4;
 
-int LMPBase = 4;
+int LMPBase = 3;
 int LMPDepth = 8;
 int LmpImprDiv = 1;
 int LmpNoImprDiv = 2;
 
-int FPDepth = 6;
-int FPMargin1 = 90;
-int FPMargin2 = 80;
+int FPDepth = 7;
+int FPMargin1 = 80;
+int FPMargin2 = 75;
 
-int HistPruneDepth = 4;
+int HistPruneDepth = 5;
 int HistPruneThreshold = 1200;
 
 int SeePruningDepth = 9;
-int SeePruningQuietMargin = -80;
+int SeePruningQuietMargin = -65;
 int SeePruningNoisyMargin = -15;
 
 int SEDepth = 7;
@@ -112,15 +121,15 @@ int SEBetaDepthFactor = 150;
 int SEDoubleExtMargin = 14;
 int SETripleExtMargin = 125;
 
-int HistExtThreshold = 7000;
+int HistExtThreshold = 18000;
 int HistExtMinDepth = 4;
 int MaxExtBudget = 10;
 
-int LMRMinDepth = 3;
-int LMRBase = 4;
-int LMRRatio = 16;
-int LMRHistoryDiv = 4096;
-int LMRCapHistoryDiv = 4096;
+int LMRMinDepth = 2;
+int LMRBase = 6;
+int LMRRatio = 15;
+int LMRHistoryDiv = 10240;
+int LMRCapHistoryDiv = 6144;
 int LMRAdvPawnRed = 2;
 
 int AspStartWindow = 15;
@@ -135,12 +144,12 @@ int AspThreadSpread = 8;
 int NodeTmFactor1 = 108;
 int NodeTmFactor2 = 134;
 int BmFactor1 = 109;
-int BmMinFactor = 55;
+int BmMinFactor = 75;
 int BmStabilityStep = 6;
-int TmReserveMax = 50;
+int TmReserveMax = 30;
 int TmReservePct = 10;
 int TmBaseDiv = 22;
-int TmIncPct = 75;
+int TmIncPct = 82;
 int TmOpeningMoves = 20;
 int TmOpeningPct = 80;
 int TmMidgameMoves = 40;
@@ -149,13 +158,13 @@ int TmEndgamePct = 100;
 int TmMaxAllocMult = 300;
 int TmMaxUsablePct = 70;
 int TmSoftExtDiv = 8;
-int TmMinOptPct = 25;
-int FailLowTimePct = 33;
+int TmMinOptPct = 55;
+int FailLowTimePct = 45;
 int EvalDropThreshold = 15;
 int BmStableCount = 3;
 int EvalScaleSlope = 10;
 int EvalScaleMin = 92;
-int EvalScaleMax = 135;
+int EvalScaleMax = 155;
 int FailLowEvalScale = 125;
 int BmChangeTimeScale = 115;
 int BookRepeatSkipPct = 50;
@@ -168,7 +177,7 @@ void init_LMR() noexcept {
     for (int m = 0; m < MaxActions; ++m) {
       const double log_m = std::log1p(static_cast<double>(m));
       const double reduction = offset + (log_d * log_m) / denom;
-      LMRTable[d][m] = static_cast<int>(reduction + 0.5);
+      LMRTable[d][m] = static_cast<int>(reduction * 1024.0 + 0.5);
     }
   }
 }
@@ -304,11 +313,32 @@ inline void reload_opening_book(ThreadInfo &ti) {
 }
 
 inline void configure_worker_threads(int64_t thread_count) {
+  const size_t wanted = static_cast<size_t>(std::max<int64_t>(0, thread_count - 1));
+  if (wanted == thread_data.threads.size()) return;
+
+  shutdown_worker_pool();
+  if (wanted == 0) return;
+
   try {
-    std::vector<ThreadInfo> helpers(static_cast<size_t>(thread_count - 1));
-    thread_data.threads.reserve(static_cast<size_t>(thread_count - 1));
-    thread_data.thread_infos.swap(helpers);
-  } catch (const std::bad_alloc &) {
+    thread_data.thread_infos.reserve(wanted);
+    thread_data.threads.reserve(wanted);
+    for (size_t i = 0; i < wanted; ++i) {
+      auto helper = std::make_unique<ThreadInfo>();
+      helper->thread_id = static_cast<uint16_t>(i + 1);
+      thread_data.thread_infos.push_back(std::move(helper));
+    }
+    {
+      std::lock_guard<std::mutex> lock(thread_data.pool_mutex);
+      thread_data.pool_generation = 0;
+      thread_data.pool_active = 0;
+      thread_data.pool_shutdown = false;
+      thread_data.pool_table = nullptr;
+    }
+    for (size_t i = 0; i < wanted; ++i) {
+      thread_data.threads.emplace_back(worker_thread_loop, i);
+    }
+  } catch (const std::exception &) {
+    shutdown_worker_pool();
     std::exit(EXIT_FAILURE);
   }
 }
@@ -338,7 +368,6 @@ inline std::vector<OptionEntry> build_option_table(ThreadInfo &ti) {
     ti.use_ponder = v;
     if (!v) {
       ti.pondering = false;
-      ti.ponder_hit = false;
       ti.ponder_move = MoveNone;
     }
   }));
@@ -385,6 +414,16 @@ inline std::vector<OptionEntry> build_option_table(ThreadInfo &ti) {
                               [](int64_t v) { HalfmoveScaleMax = static_cast<int>(v); }));
   entries.push_back(make_spin("Contempt", -200, 200, Contempt,
                               [](int64_t v) { Contempt = static_cast<int>(v); }));
+  entries.push_back(make_spin("AttackBonus", 0, 300, AttackBonus,
+                              [](int64_t v) { AttackBonus = static_cast<int>(v); }));
+  entries.push_back(make_spin("SacrificeBias", 0, 300, SacrificeBias,
+                              [](int64_t v) { SacrificeBias = static_cast<int>(v); }));
+  entries.push_back(make_spin("ChaosMultiPV", 1, 16, ChaosMultiPV,
+                              [](int64_t v) { ChaosMultiPV = static_cast<int>(v); }));
+  entries.push_back(make_spin("ChaosMargin", 0, 300, ChaosMargin,
+                              [](int64_t v) { ChaosMargin = static_cast<int>(v); }));
+  entries.push_back(make_spin("ChaosTemp", 0, 200, ChaosTemp,
+                              [](int64_t v) { ChaosTemp = static_cast<int>(v); }));
   entries.push_back(make_spin("SeeValPawn", 20, 300, SeeValues[PieceTypes::Pawn],
                               [](int64_t v) { SeeValues[PieceTypes::Pawn] = static_cast<int>(v); }));
   entries.push_back(make_spin("SeeValKnight", 100, 1000, SeeValues[PieceTypes::Knight],
@@ -421,6 +460,10 @@ inline std::vector<OptionEntry> build_option_table(ThreadInfo &ti) {
                               [](int64_t v) { CorrCont2EvalPct = static_cast<int>(v); }));
   entries.push_back(make_spin("CorrCont2UpdPct", 0, 200, CorrCont2UpdPct,
                               [](int64_t v) { CorrCont2UpdPct = static_cast<int>(v); }));
+  entries.push_back(make_spin("CorrMajorEvalPct", 0, 200, CorrMajorEvalPct,
+                              [](int64_t v) { CorrMajorEvalPct = static_cast<int>(v); }));
+  entries.push_back(make_spin("CorrMinorEvalPct", 0, 200, CorrMinorEvalPct,
+                              [](int64_t v) { CorrMinorEvalPct = static_cast<int>(v); }));
 
   // History & Move Ordering
   entries.push_back(make_spin("HistBonus", 50, 800, HistBonus,
@@ -647,9 +690,10 @@ inline std::vector<OptionEntry> build_option_table(ThreadInfo &ti) {
   return entries;
 }
 
-inline void handle_setoption(std::istringstream &iss,
-                             const std::vector<OptionEntry> &registry) {
-  std::string token, target_name, raw_val;
+inline void parse_setoption_stream(std::istringstream &iss,
+                                   std::string &target_name,
+                                   std::string &raw_val) {
+  std::string token;
   bool reading_name = false;
   while (iss >> token) {
     if (token == "name") {
@@ -662,23 +706,107 @@ inline void handle_setoption(std::istringstream &iss,
       target_name += token;
     }
   }
+}
 
-  std::string cleaned_val = trim_whitespace(raw_val);
+inline void apply_option_value(const std::string &target_name,
+                               std::string cleaned_val,
+                               std::vector<OptionEntry> &registry,
+                               bool update_default) {
   if (cleaned_val == "<empty>") cleaned_val.clear();
 
-  const std::string key = ascii_lower(target_name);
-  for (const OptionEntry &opt : registry) {
+  const std::string key = ascii_lower(trim_whitespace(target_name));
+  if (key.empty()) return;
+
+  for (OptionEntry &opt : registry) {
     if (ascii_lower(opt.label) != key) continue;
     int64_t num = 0;
     bool flag = false;
     if (opt.type == OptionType::Integer && parse_int64(cleaned_val, num)) {
-      opt.on_int(std::clamp(num, opt.lo, opt.hi));
+      const int64_t clamped = std::clamp(num, opt.lo, opt.hi);
+      const std::string text_val = std::to_string(clamped);
+      if (!update_default || text_val != opt.initial) {
+        opt.on_int(clamped);
+        if (update_default) opt.initial = text_val;
+      }
     } else if (opt.type == OptionType::Toggle && parse_check(cleaned_val, flag)) {
-      opt.on_bool(flag);
+      const std::string text_val = flag ? "true" : "false";
+      if (!update_default || text_val != opt.initial) {
+        opt.on_bool(flag);
+        if (update_default) opt.initial = text_val;
+      }
     } else if (opt.type == OptionType::Text) {
-      opt.on_text(cleaned_val);
+      if (!update_default || cleaned_val != opt.initial) {
+        opt.on_text(cleaned_val);
+        if (update_default) opt.initial = cleaned_val;
+      }
     }
     break;
+  }
+}
+
+inline void handle_setoption(std::istringstream &iss,
+                             std::vector<OptionEntry> &registry) {
+  std::string target_name, raw_val;
+  parse_setoption_stream(iss, target_name, raw_val);
+  apply_option_value(target_name, trim_whitespace(raw_val), registry, false);
+}
+
+inline void load_config_ini(std::vector<OptionEntry> &registry) {
+  const std::string resolved = resolve_file_path("config.ini");
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(resolved, ec)) return;
+
+  std::ifstream in(resolved);
+  if (!in) return;
+
+  std::string raw_line;
+  bool first_line = true;
+  while (std::getline(in, raw_line)) {
+    if (first_line) {
+      first_line = false;
+      if (raw_line.size() >= 3 &&
+          static_cast<unsigned char>(raw_line[0]) == 0xEF &&
+          static_cast<unsigned char>(raw_line[1]) == 0xBB &&
+          static_cast<unsigned char>(raw_line[2]) == 0xBF) {
+        raw_line.erase(0, 3);
+      }
+    }
+
+    std::string line = trim_whitespace(raw_line);
+    if (line.empty() || line[0] == '#' || line[0] == ';' ||
+        (line.size() >= 2 && line[0] == '/' && line[1] == '/')) {
+      continue;
+    }
+    if (line.front() == '[' && line.back() == ']') continue;
+
+    if (ascii_lower(line).rfind("setoption ", 0) == 0) {
+      std::istringstream set_iss(line.substr(10));
+      std::string name_part, val_part;
+      parse_setoption_stream(set_iss, name_part, val_part);
+      apply_option_value(name_part, trim_whitespace(val_part), registry, true);
+      continue;
+    }
+
+    const size_t eq_pos = line.find('=');
+    const size_t colon_pos = line.find(':');
+    const size_t sep_pos = (eq_pos != std::string::npos) ? eq_pos : colon_pos;
+    if (sep_pos == std::string::npos) continue;
+
+    std::string key = trim_whitespace(line.substr(0, sep_pos));
+    std::string val = trim_whitespace(line.substr(sep_pos + 1));
+    if (!val.empty() && (val.front() == '"' || val.front() == '\'')) {
+      const char quote = val.front();
+      const size_t close_pos = val.find(quote, 1);
+      if (close_pos != std::string::npos) {
+        val = val.substr(1, close_pos - 1);
+      }
+    } else {
+      const size_t comment_pos = val.find_first_of("#;");
+      if (comment_pos != std::string::npos) {
+        val = trim_whitespace(val.substr(0, comment_pos));
+      }
+    }
+    apply_option_value(key, val, registry, true);
   }
 }
 
@@ -727,19 +855,7 @@ inline void handle_position(std::istringstream &iss, BoardState &pos,
       ti.search_ply = saved_sply;
       return;
     }
-
-    if (ti.game_ply >= MaxGameLen - MaxSearchPly - 2) {
-      std::move(ti.game_hist.begin() + MaxGameLen / 2, ti.game_hist.end(),
-                ti.game_hist.begin());
-      ti.game_ply -= MaxGameLen / 2;
-    }
-
-    StateRecord &rec = ti.game_hist[ti.game_ply];
-    rec.position_key = pos.zobrist_key;
-    rec.played_move = move;
-    rec.piece_moved = pos.board[extract_from(move)];
-    if (ti.game_ply + 1 < MaxGameLen) ++ti.game_ply;
-    make_move(pos, move);
+    record_and_make_move(pos, ti, move);
   }
   ti.search_ply = 0;
 }
@@ -769,13 +885,6 @@ inline Action pick_opening_book_move(const BoardState &pos, ThreadInfo &ti) {
   }
 
   ti.recent_book_keys[ti.recent_book_head++ % ti.recent_book_keys.size()] = book_key;
-
-  std::array<Action, MaxActions> legal{};
-  const int n_legal = legal_movegen(pos, legal.data());
-  if (std::find(legal.begin(), legal.begin() + n_legal, chosen) ==
-      legal.begin() + n_legal) {
-    return MoveNone;
-  }
   return chosen;
 }
 
@@ -786,7 +895,6 @@ inline void handle_go(std::istringstream &iss, BoardState &pos, ThreadInfo &ti,
 
   ti.start_time = std::chrono::steady_clock::now();
   ti.infinite_search = false;
-  ti.ponder_hit = false;
   ti.pondering = false;
   ti.ponder_move = MoveNone;
   thread_data.ponder_hit_time = -1;
@@ -941,23 +1049,21 @@ inline void handle_go(std::istringstream &iss, BoardState &pos, ThreadInfo &ti,
 }
 
 inline void handle_hashfull() {
-  int occupied_buckets = 0;
+  int occupied_slots = 0;
   int sample_len = static_cast<int>(std::min<uint64_t>(safe_TT_size(), 1000ULL));
   if (sample_len <= 0) sample_len = 0;
 
   {
     std::lock_guard<std::mutex> guard(thread_data.data_mutex);
     for (int i = 0; i < sample_len; ++i) {
-      const auto &entries = TT[static_cast<size_t>(i)].entries;
-      const bool non_empty = std::any_of(entries.begin(), entries.end(), [](const TTEntry &e) {
-        return e.score != 0 || e.get_type() != EntryTypes::None;
-      });
-      if (non_empty) ++occupied_buckets;
+      for (const TTSlot &slot : TT[static_cast<size_t>(i)].entries) {
+        if (slot.data.load(std::memory_order_relaxed) != 0ULL) ++occupied_slots;
+      }
     }
   }
 
-  const int denom = sample_len ? sample_len : 1;
-  safe_printf("info hashfull %d\n", (occupied_buckets * 1000) / denom);
+  const int denom = sample_len ? sample_len * BucketEntries : 1;
+  safe_printf("info hashfull %d\n", (occupied_slots * 1000) / denom);
 }
 
 inline bool stops_active_search(std::string_view cmd) noexcept {
@@ -975,7 +1081,7 @@ inline void uci(ThreadInfo &thread_info, BoardState &position,
   std::setvbuf(stdin, nullptr, _IONBF, 0);
   std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-  new_game(thread_info, TT);
+  new_game(thread_info, TT, false);
   set_board(position, thread_info, std::string(detail_uci::kStartFen));
   if (!load_embedded_nnue()) std::exit(EXIT_FAILURE);
 
@@ -994,8 +1100,9 @@ inline void uci(ThreadInfo &thread_info, BoardState &position,
     join_worker(search_worker);
   };
 
-  const std::vector<UciOption> option_table =
+  std::vector<UciOption> option_table =
       detail_uci::build_option_table(thread_info);
+  detail_uci::load_config_ini(option_table);
 
   std::string line;
   while (std::getline(in_stream, line)) {
@@ -1090,6 +1197,7 @@ inline void uci(ThreadInfo &thread_info, BoardState &position,
     join_worker(search_worker);
   }
   thread_data.stop = true;
+  shutdown_worker_pool();
   if (tb_initialized) {
     tb_free();
     tb_initialized = false;

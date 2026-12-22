@@ -9,8 +9,6 @@
 #include <type_traits>
 #include <utility>
 
-void init_bbs() noexcept;
-
 enum Square : int {
   a1, b1, c1, d1, e1, f1, g1, h1,
   a2, b2, c2, d2, e2, f2, g2, h2,
@@ -123,7 +121,7 @@ inline int pop_lsb(uint64_t &mask) noexcept {
   return PawnAttacks[static_cast<size_t>(side & 1)][static_cast<size_t>(sq)];
 }
 
-[[nodiscard]] inline uint64_t BISHOP_ATK_SAFE(int sq, uint64_t occ) noexcept {
+[[nodiscard]] inline uint64_t get_bishop_attacks(int sq, uint64_t occ) noexcept {
   if (!is_valid_square(sq)) [[unlikely]] return 0ULL;
   const size_t s = static_cast<size_t>(sq);
   // A 64-bit product shifted by 55 is below 512, the table width.
@@ -131,20 +129,12 @@ inline int pop_lsb(uint64_t &mask) noexcept {
   return BishopAttacks[s][((occ & BishopMasks[s]) * BishopMagics[s]) >> 55U];
 }
 
-[[nodiscard]] inline uint64_t ROOK_ATK_SAFE(int sq, uint64_t occ) noexcept {
+[[nodiscard]] inline uint64_t get_rook_attacks(int sq, uint64_t occ) noexcept {
   if (!is_valid_square(sq)) [[unlikely]] return 0ULL;
   const size_t s = static_cast<size_t>(sq);
   // A 64-bit product shifted by 52 is below 4096, the table width.
   static_assert(std::tuple_size_v<std::remove_reference_t<decltype(RookAttacks[0])>> == (1u << (64 - 52)));
   return RookAttacks[s][((occ & RookMasks[s]) * RookMagics[s]) >> 52U];
-}
-
-[[nodiscard]] inline uint64_t get_bishop_attacks(int sq, uint64_t occ) noexcept {
-  return BISHOP_ATK_SAFE(sq, occ);
-}
-
-[[nodiscard]] inline uint64_t get_rook_attacks(int sq, uint64_t occ) noexcept {
-  return ROOK_ATK_SAFE(sq, occ);
 }
 
 namespace detail_bb {
@@ -300,7 +290,6 @@ inline void populate_leaper_tables() noexcept {
                               int threshold) noexcept {
   const int origin = extract_from(encoded_move);
   const int target = extract_to(encoded_move);
-  if (!is_valid_square(origin) || !is_valid_square(target)) return false;
 
   const int mover_code = pos.board[static_cast<size_t>(origin)];
   if (mover_code == Pieces::Blank || get_color(mover_code) != pos.color) return false;

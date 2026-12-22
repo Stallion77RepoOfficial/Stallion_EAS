@@ -111,16 +111,7 @@ inline int native_selfplay(const std::vector<std::string_view> &args, ThreadInfo
       uint64_t ply = 0;
       int result = -1;
       std::string reason;
-      auto play = [&](Action move) {
-        if (ti.game_ply >= MaxGameLen - MaxSearchPly - 2) {
-          std::move(ti.game_hist.begin() + MaxGameLen / 2, ti.game_hist.end(), ti.game_hist.begin());
-          ti.game_ply -= MaxGameLen / 2;
-        }
-        auto &h = ti.game_hist[ti.game_ply++];
-        h = {}; h.position_key = p.zobrist_key; h.played_move = move;
-        h.piece_moved = p.board[extract_from(move)];
-        make_move(p, move);
-      };
+      auto play = [&](Action move) { record_and_make_move(p, ti, move); };
       while (true) {
         std::array<Action, MaxActions> moves{};
         const int count = legal_movegen(p, moves.data());

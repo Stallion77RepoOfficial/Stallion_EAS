@@ -1,7 +1,8 @@
 EXE := stallion_eas_mac
 CXX := clang++
-CXXFLAGS := -O3 -std=c++23 -ffast-math -pthread
-ARCH_FLAGS ?= $(if $(filter arm64,$(shell uname -m)),-march=armv8-a,)
+CXXFLAGS := -O3 -std=c++23 -ffast-math -pthread -fvisibility=hidden -fvisibility-inlines-hidden
+ARCH_FLAGS ?= $(if $(filter arm64,$(shell uname -m)),-mcpu=apple-m1,)
+LDFLAGS := -Wl,-dead_strip
 LDLIBS := -lm
 STRIP := strip
 include Makefile.rules

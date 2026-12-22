@@ -82,6 +82,10 @@ struct TimeManager {
                    bool is_movetime = false) noexcept;
 };
 
+constexpr int MinUciElo = 1000;
+constexpr int MaxUciElo = 3200;
+constexpr int DefaultUciElo = 3000;
+
 struct ThreadInfoBase {
   uint16_t thread_id = 0;
   std::array<StateRecord, MaxGameLen> game_hist{};
@@ -103,16 +107,18 @@ struct ThreadInfoBase {
   NNUE_State nnue_state;
   MoveBufferPool move_buffers;
 
-  MultiArray<int16_t, 14, 64> HistoryScores;
-  MultiArray<int16_t, 14, 64, 14, 64> ContHistScores;
-  MultiArray<int16_t, 14, 64, 7> CapHistScores;
-  MultiArray<int16_t, MaxLowPlyHistDepth, 14, 64> LowPlyHistory;
-  MultiArray<int16_t, 2, 16384> PawnCorrHist;
-  MultiArray<int16_t, 2, 2, 16384> NonPawnCorrHist;
-  MultiArray<int16_t, 2, 14, 64> Cont1CorrHist;
-  MultiArray<int16_t, 2, 14, 64> Cont2CorrHist;
-  MultiArray<Action, MaxSearchPly + 1, 2> KillerMoves;
-  MultiArray<Action, 14, 64> CounterMoves;
+  MultiArray<int16_t, 14, 64> HistoryScores{};
+  MultiArray<int16_t, 14, 64, 14, 64> ContHistScores{};
+  MultiArray<int16_t, 14, 64, 7> CapHistScores{};
+  MultiArray<int16_t, MaxLowPlyHistDepth, 14, 64> LowPlyHistory{};
+  MultiArray<int16_t, 2, 16384> PawnCorrHist{};
+  MultiArray<int16_t, 2, 2, 16384> NonPawnCorrHist{};
+  MultiArray<int16_t, 2, 16384> MajorCorrHist{};
+  MultiArray<int16_t, 2, 16384> MinorCorrHist{};
+  MultiArray<int16_t, 2, 14, 64> Cont1CorrHist{};
+  MultiArray<int16_t, 2, 14, 64> Cont2CorrHist{};
+  MultiArray<Action, MaxSearchPly + 1, 2> KillerMoves{};
+  MultiArray<Action, 14, 64> CounterMoves{};
 
   uint16_t current_iter = 0;
 
@@ -128,7 +134,7 @@ struct ThreadInfoBase {
   int mate_search = 0;
   uint64_t max_nodes_searched = UINT64_MAX / 2;
 
-  std::array<Action, MaxSearchPly * MaxSearchPly> pv;
+  std::array<Action, MaxSearchPly * MaxSearchPly> pv{};
 
   BoardState position;
 
@@ -168,16 +174,14 @@ struct ThreadInfoBase {
   int ponder_time_factor = 200;
 
   bool uci_limit_strength = false;
-  int uci_elo = 3000;
+  int uci_elo = DefaultUciElo;
 
   std::array<uint64_t, 32> recent_book_keys{};
   uint8_t recent_book_head = 0;
   uint8_t root_color = Colors::White;
-};
 
-constexpr int MinUciElo = 1000;
-constexpr int MaxUciElo = 3200;
-constexpr int DefaultUciElo = 3000;
+  std::array<uint64_t, 8192> eval_cache{};
+};
 
 inline uint64_t uci_elo_max_nodes(int elo) noexcept {
   const double bounded = static_cast<double>(std::clamp(elo, MinUciElo, MaxUciElo));
@@ -188,20 +192,17 @@ inline uint64_t uci_elo_max_nodes(int elo) noexcept {
 struct ThreadInfo : ThreadInfoBase {
   std::atomic<uint64_t> nodes{0};
   std::atomic<bool> pondering{false};
-  std::atomic<bool> ponder_hit{false};
 
   ThreadInfo() = default;
   ThreadInfo(const ThreadInfo &other) : ThreadInfoBase(other) {
     nodes.store(other.nodes.load(std::memory_order_relaxed), std::memory_order_relaxed);
     pondering.store(other.pondering.load(std::memory_order_relaxed), std::memory_order_relaxed);
-    ponder_hit.store(other.ponder_hit.load(std::memory_order_relaxed), std::memory_order_relaxed);
   }
   ThreadInfo &operator=(const ThreadInfo &other) {
     if (this != &other) {
       ThreadInfoBase::operator=(other);
       nodes.store(other.nodes.load(std::memory_order_relaxed), std::memory_order_relaxed);
       pondering.store(other.pondering.load(std::memory_order_relaxed), std::memory_order_relaxed);
-      ponder_hit.store(other.ponder_hit.load(std::memory_order_relaxed), std::memory_order_relaxed);
     }
     return *this;
   }
@@ -215,7 +216,7 @@ inline RootAction *find_root_move(ThreadInfo &ti, Action move) noexcept {
 }
 
 struct ThreadData {
-  std::vector<ThreadInfo> thread_infos;
+  std::vector<std::unique_ptr<ThreadInfo>> thread_infos;
   std::vector<std::thread> threads;
   std::atomic<bool> stop{true};
   std::atomic<bool> emit_bestmove{true};
@@ -223,14 +224,48 @@ struct ThreadData {
   std::atomic<bool> is_frc{false};
   std::mutex data_mutex;
   std::atomic<uint64_t> tb_hits{0};
-  std::atomic<uint64_t> tb_fails{0};
   std::atomic<bool> pondering{false};
   std::atomic<int64_t> ponder_hit_time{-1};
   std::mutex control_mutex;
   std::condition_variable control_cv;
+
+  std::mutex pool_mutex;
+  std::condition_variable pool_start_cv;
+  std::condition_variable pool_done_cv;
+  uint64_t pool_generation{0};
+  size_t pool_active{0};
+  bool pool_shutdown{false};
+  TranspositionTable *pool_table{nullptr};
+
+  void shutdown_pool() noexcept {
+    {
+      std::lock_guard<std::mutex> lock(pool_mutex);
+      if (threads.empty()) {
+        thread_infos.clear();
+        return;
+      }
+      pool_shutdown = true;
+    }
+    pool_start_cv.notify_all();
+    for (std::thread &t : threads) {
+      if (t.joinable()) t.join();
+    }
+    threads.clear();
+    thread_infos.clear();
+    {
+      std::lock_guard<std::mutex> lock(pool_mutex);
+      pool_shutdown = false;
+      pool_active = 0;
+      pool_table = nullptr;
+    }
+  }
+
+  ~ThreadData() { shutdown_pool(); }
 };
 
 inline ThreadData thread_data;
+
+inline void shutdown_worker_pool() noexcept { thread_data.shutdown_pool(); }
 
 inline std::mutex &get_print_mutex() {
   static std::mutex io_mutex;
@@ -250,14 +285,9 @@ inline void safe_printf(const char *fmt, ...) {
 }
 
 constexpr int DefaultHashMB = 256;
-inline uint64_t TT_size = (1 << 20);
-inline std::vector<TTBucket> TT(TT_size);
+inline uint64_t TT_size = 0;
+inline TranspositionTable TT;
 inline std::atomic<bool> TT_resizing{false};
-inline std::array<std::mutex, 4096> tt_mutexes;
-
-constexpr inline uint32_t get_hash_low_bits(uint64_t hash) noexcept {
-  return static_cast<uint32_t>(hash);
-}
 
 constexpr inline int32_t score_to_tt(int32_t score, int32_t ply) noexcept {
   if (score == ScoreNone) return ScoreNone;
@@ -273,8 +303,8 @@ constexpr inline int32_t score_from_tt(int32_t score, int32_t ply) noexcept {
   return score;
 }
 
-inline uint64_t require_TT_size(const std::vector<TTBucket> &table) noexcept {
-  // Search threads are joined before resizing or clearing the table.
+inline uint64_t require_TT_size(const TranspositionTable &table) noexcept {
+  // Search threads are idle before resizing or clearing the table.
   if (TT_resizing.load(std::memory_order_acquire) || table.empty()) {
     std::exit(EXIT_FAILURE);
   }
@@ -297,28 +327,30 @@ constexpr inline uint64_t tt_slot_index(uint64_t hash, uint64_t table_len) noexc
   return static_cast<uint64_t>((uint128_t(hash) * uint128_t(table_len)) >> 64);
 }
 
-constexpr inline bool is_empty_slot(const TTEntry &entry) noexcept {
-  return entry.score == 0 && entry.get_type() == EntryTypes::None;
-}
-
 constexpr inline uint8_t pack_age_bound(uint8_t age_gen, uint8_t bound_type,
                                         bool is_pv = false) noexcept {
   return static_cast<uint8_t>(((age_gen & 0x1FU) << 3U) | (is_pv ? 0x04U : 0U) |
                               (bound_type & 0x03U));
 }
 
-inline TTEntry &select_victim(std::array<TTEntry, BucketEntries> &slots,
-                              uint8_t searches) noexcept {
-  int victim_idx = 0;
-  int min_quality = entry_quality(slots[0], searches);
-  for (int i = 1; i < BucketEntries; ++i) {
-    const int q = entry_quality(slots[i], searches);
-    if (q < min_quality) {
-      min_quality = q;
-      victim_idx = i;
-    }
-  }
-  return slots[static_cast<size_t>(victim_idx)];
+constexpr inline uint64_t pack_tt_data(int16_t static_eval, int16_t score,
+                                       Move best_move, uint8_t depth,
+                                       uint8_t age_bound) noexcept {
+  return static_cast<uint64_t>(static_cast<uint16_t>(static_eval)) |
+         (static_cast<uint64_t>(static_cast<uint16_t>(score)) << 16U) |
+         (static_cast<uint64_t>(best_move) << 32U) |
+         (static_cast<uint64_t>(depth) << 48U) |
+         (static_cast<uint64_t>(age_bound) << 56U);
+}
+
+constexpr inline TTEntry unpack_tt_data(uint64_t word) noexcept {
+  TTEntry e;
+  e.static_eval = static_cast<int16_t>(static_cast<uint16_t>(word & 0xFFFFULL));
+  e.score = static_cast<int16_t>(static_cast<uint16_t>((word >> 16U) & 0xFFFFULL));
+  e.best_move = static_cast<Move>((word >> 32U) & 0xFFFFULL);
+  e.depth = static_cast<uint8_t>((word >> 48U) & 0xFFULL);
+  e.age_bound = static_cast<uint8_t>((word >> 56U) & 0xFFULL);
+  return e;
 }
 
 constexpr inline uint64_t read_be64(const unsigned char *p) noexcept {
@@ -333,7 +365,24 @@ constexpr inline uint16_t read_be16(const unsigned char *p) noexcept {
 
 }  // namespace detail_util
 
-inline void new_game(ThreadInfo &ti, std::vector<TTBucket> &table) {
+inline void clear_thread_tables(ThreadInfo &ti) noexcept {
+  ti.HistoryScores.fill({});
+  ti.ContHistScores.fill({});
+  ti.CapHistScores.fill({});
+  ti.LowPlyHistory.fill({});
+  ti.PawnCorrHist.fill({});
+  ti.NonPawnCorrHist.fill({});
+  ti.MajorCorrHist.fill({});
+  ti.MinorCorrHist.fill({});
+  ti.Cont1CorrHist.fill({});
+  ti.Cont2CorrHist.fill({});
+  ti.KillerMoves.fill({});
+  ti.CounterMoves.fill({});
+  ti.eval_cache.fill(0ULL);
+}
+
+inline void new_game(ThreadInfo &ti, TranspositionTable &table,
+                     bool clear_tt = true) {
   std::lock_guard<std::mutex> guard(thread_data.data_mutex);
   ti.thread_id = 0;
   ti.game_ply = 0;
@@ -341,23 +390,22 @@ inline void new_game(ThreadInfo &ti, std::vector<TTBucket> &table) {
   ti.searches = 0;
   ti.nodes.store(0);
 
-  ti.HistoryScores.fill({});
-  ti.ContHistScores.fill({});
-  ti.CapHistScores.fill({});
-  ti.LowPlyHistory.fill({});
-  ti.PawnCorrHist.fill({});
-  ti.NonPawnCorrHist.fill({});
-  ti.Cont1CorrHist.fill({});
-  ti.Cont2CorrHist.fill({});
-  ti.KillerMoves.fill({});
-  ti.CounterMoves.fill({});
+  clear_thread_tables(ti);
   ti.game_hist.fill({});
   ti.recent_book_keys.fill(0);
   ti.recent_book_head = 0;
 
-  TT_resizing.store(true);
-  table.assign(TT_size, TTBucket{});
-  TT_resizing.store(false);
+  for (auto &helper : thread_data.thread_infos) {
+    clear_thread_tables(*helper);
+    helper->searches = 0;
+    helper->nodes.store(0, std::memory_order_relaxed);
+  }
+
+  if (clear_tt) {
+    TT_resizing.store(true, std::memory_order_release);
+    table.clear();
+    TT_resizing.store(false, std::memory_order_release);
+  }
 }
 
 inline void resize_TT(int size_mb) {
@@ -366,10 +414,9 @@ inline void resize_TT(int size_mb) {
   TT_resizing.store(true, std::memory_order_release);
 
   const uint64_t bucket_count =
-      static_cast<uint64_t>(bounded_mb) * 1024ULL * 1024ULL / sizeof(TTBucket);
+      std::max<uint64_t>(1ULL, static_cast<uint64_t>(bounded_mb) * 1024ULL * 1024ULL / sizeof(TTBucket));
   try {
-    std::vector<TTBucket> resized(bucket_count);
-    TT.swap(resized);
+    TT.resize(bucket_count);
     TT_size = TT.size();
   } catch (const std::bad_alloc &) {
     std::exit(EXIT_FAILURE);
@@ -384,24 +431,31 @@ inline void safe_TT_prefetch(uint64_t hash) noexcept {
 }
 
 inline TTEntry probe_entry(uint64_t hash, bool &hit, uint8_t searches,
-                           std::vector<TTBucket> &table) {
+                           TranspositionTable &table) noexcept {
   const uint64_t len = require_TT_size(table);
-  const uint32_t tag = get_hash_low_bits(hash);
   const uint64_t idx = detail_util::tt_slot_index(hash, len);
-
-  std::unique_lock<std::mutex> guard(
-      tt_mutexes[idx % tt_mutexes.size()], std::defer_lock);
-  if (!thread_data.thread_infos.empty()) guard.lock();
-
   TTBucket &bucket = table[static_cast<size_t>(idx)];
-  for (TTEntry &slot : bucket.entries) {
-    const bool empty = detail_util::is_empty_slot(slot);
-    if (empty) break;
-    if (slot.position_key == tag) {
-      hit = true;
-      slot.age_bound =
-          detail_util::pack_age_bound(searches, slot.get_type(), slot.get_pv());
-      return slot;
+
+  const int cur_age = static_cast<int>(searches & 0x1FU);
+  for (TTSlot &slot : bucket.entries) {
+    const uint64_t d = slot.data.load(std::memory_order_relaxed);
+    if (d == 0ULL) continue;
+    const uint64_t k = slot.key.load(std::memory_order_relaxed);
+    if ((k ^ d) == hash) {
+      const TTEntry entry = detail_util::unpack_tt_data(d);
+      if (entry.get_type() != EntryTypes::None) {
+        if (entry.get_age() != cur_age) {
+          const uint8_t refreshed_meta = detail_util::pack_age_bound(
+              searches, entry.get_type(), entry.get_pv());
+          const uint64_t refreshed = detail_util::pack_tt_data(
+              entry.static_eval, entry.score, entry.best_move, entry.depth,
+              refreshed_meta);
+          slot.data.store(refreshed, std::memory_order_relaxed);
+          slot.key.store(hash ^ refreshed, std::memory_order_relaxed);
+        }
+        hit = true;
+        return entry;
+      }
     }
   }
 
@@ -411,44 +465,64 @@ inline TTEntry probe_entry(uint64_t hash, bool &hit, uint8_t searches,
 
 inline void insert_entry(uint64_t hash, int depth, Action best_move,
                          int32_t static_eval, int32_t score, uint8_t bound_type,
-                         uint8_t searches, bool tt_pv = false) {
+                         uint8_t searches, bool tt_pv = false) noexcept {
   const uint64_t len = require_TT_size(TT);
-  const uint32_t tag = get_hash_low_bits(hash);
   const uint64_t idx = detail_util::tt_slot_index(hash, len);
-
-  const uint8_t clamped_depth = static_cast<uint8_t>(std::clamp(depth, 0, 255));
-  auto write_fields = [&](TTEntry &slot, uint8_t meta) noexcept {
-    slot.position_key = tag;
-    slot.depth = clamped_depth;
-    slot.static_eval = static_eval;
-    slot.score = score;
-    slot.age_bound = meta;
-  };
-
-  std::unique_lock<std::mutex> guard(
-      tt_mutexes[idx % tt_mutexes.size()], std::defer_lock);
-  if (!thread_data.thread_infos.empty()) guard.lock();
   auto &slots = TT[static_cast<size_t>(idx)].entries;
 
-  for (TTEntry &slot : slots) {
-    const bool empty = detail_util::is_empty_slot(slot);
-    if (!empty && slot.position_key != tag) continue;
-    const bool same_key = (!empty && slot.position_key == tag);
-    const bool pv_flag = tt_pv || (same_key && slot.get_pv());
-    if (best_move != MoveNone || !same_key) slot.best_move = best_move;
-    if (same_key && bound_type != EntryTypes::Exact && slot.depth > depth + TtReplaceDepthMargin) {
-      if (pv_flag && !slot.get_pv()) {
-        slot.age_bound = detail_util::pack_age_bound(searches, slot.get_type(), true);
+  const uint8_t clamped_depth = static_cast<uint8_t>(std::clamp(depth, 0, 255));
+  TTSlot *empty_slot = nullptr;
+  TTSlot *victim_slot = &slots[0];
+  int min_quality = INT32_MAX;
+
+  for (TTSlot &slot : slots) {
+    const uint64_t d = slot.data.load(std::memory_order_relaxed);
+    if (d == 0ULL) {
+      if (!empty_slot) empty_slot = &slot;
+      continue;
+    }
+    const uint64_t k = slot.key.load(std::memory_order_relaxed);
+    const TTEntry existing = detail_util::unpack_tt_data(d);
+    if ((k ^ d) == hash && existing.get_type() != EntryTypes::None) {
+      const bool pv_flag = tt_pv || existing.get_pv();
+      if (bound_type != EntryTypes::Exact &&
+          ((depth == 0 && existing.depth > 0) ||
+           existing.depth > depth + TtReplaceDepthMargin)) {
+        const Move kept_move =
+            (existing.best_move != MoveNone) ? existing.best_move : best_move;
+        if (kept_move != existing.best_move || (pv_flag && !existing.get_pv())) {
+          const uint8_t meta =
+              detail_util::pack_age_bound(searches, existing.get_type(), pv_flag);
+          const uint64_t updated = detail_util::pack_tt_data(
+              existing.static_eval, existing.score, kept_move, existing.depth, meta);
+          slot.data.store(updated, std::memory_order_relaxed);
+          slot.key.store(hash ^ updated, std::memory_order_relaxed);
+        }
+        return;
       }
+      const Move out_move = (best_move != MoveNone) ? best_move : existing.best_move;
+      const uint8_t meta = detail_util::pack_age_bound(searches, bound_type, pv_flag);
+      const uint64_t packed = detail_util::pack_tt_data(
+          static_cast<int16_t>(static_eval), static_cast<int16_t>(score), out_move,
+          clamped_depth, meta);
+      slot.data.store(packed, std::memory_order_relaxed);
+      slot.key.store(hash ^ packed, std::memory_order_relaxed);
       return;
     }
-    write_fields(slot, detail_util::pack_age_bound(searches, bound_type, pv_flag));
-    return;
+    const int q = entry_quality(existing, searches);
+    if (q < min_quality) {
+      min_quality = q;
+      victim_slot = &slot;
+    }
   }
 
-  TTEntry &victim = detail_util::select_victim(slots, searches);
-  write_fields(victim, detail_util::pack_age_bound(searches, bound_type, tt_pv));
-  victim.best_move = best_move;
+  TTSlot *target = empty_slot ? empty_slot : victim_slot;
+  const uint8_t meta = detail_util::pack_age_bound(searches, bound_type, tt_pv);
+  const uint64_t packed = detail_util::pack_tt_data(
+      static_cast<int16_t>(static_eval), static_cast<int16_t>(score), best_move,
+      clamped_depth, meta);
+  target->data.store(packed, std::memory_order_relaxed);
+  target->key.store(hash ^ packed, std::memory_order_relaxed);
 }
 
 constexpr inline uint64_t mix_key(uint64_t val) noexcept {
@@ -497,16 +571,21 @@ inline void calculate(BoardState &pos) noexcept {
   uint64_t pawn_hash = 0ULL;
   pos.non_pawn_key[Colors::White] = 0ULL;
   pos.non_pawn_key[Colors::Black] = 0ULL;
+  pos.major_key = 0ULL;
+  pos.minor_key = 0ULL;
 
   for (int sq = 0; sq < 64; ++sq) {
     const int pc = pos.board[sq];
     if (!pc) continue;
     const uint64_t k = zobrist_keys[get_zobrist_key(pc, sq)];
     full_hash ^= k;
-    if (get_piece_type(pc) == PieceTypes::Pawn) {
+    const int pt = get_piece_type(pc);
+    if (pt == PieceTypes::Pawn) {
       pawn_hash ^= k;
     } else {
       pos.non_pawn_key[get_color(pc)] ^= k;
+      if (is_major_corr_piece(pt)) pos.major_key ^= k;
+      if (is_minor_corr_piece(pt)) pos.minor_key ^= k;
     }
   }
 
@@ -706,8 +785,9 @@ inline void adjust_soft_limit(ThreadInfo &ti, uint64_t best_move_nodes,
 
   const double bm_share =
       std::clamp(static_cast<double>(best_move_nodes) / visited, 0.0, 1.0);
-  const double node_scale =
+  const double raw_node_scale =
       (static_cast<double>(NodeTmFactor1) / 100.0 - bm_share) * NodeTmFactor2 / 100.0;
+  const double node_scale = std::max(0.65, raw_node_scale);
   const double stability_scale =
       std::max(BmMinFactor / 100.0,
                BmFactor1 / 100.0 - (bm_stability * (BmStabilityStep / 100.0)));
@@ -720,5 +800,6 @@ inline void adjust_soft_limit(ThreadInfo &ti, uint64_t best_move_nodes,
   const uint64_t clamped_time = static_cast<uint64_t>(std::clamp<long double>(
       scaled_time, static_cast<long double>(min_opt), static_cast<long double>(ti.max_time)));
   ti.opt_time = std::min<uint64_t>(clamped_time, ti.max_time);
-  ti.time_manager.soft_limit = ti.opt_time;
+  ti.time_manager.soft_limit =
+      std::min<uint64_t>(ti.max_time, std::max<uint64_t>(ti.opt_time, ti.original_opt));
 }

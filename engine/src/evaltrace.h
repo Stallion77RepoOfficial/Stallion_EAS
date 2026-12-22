@@ -21,7 +21,9 @@ inline void evaltrace(BoardState position, ThreadInfo &ti, uint64_t node_limit) 
     ti.pondering = false;
     ti.start_time = std::chrono::steady_clock::now();
     ti.nnue_state.reset_nnue(position);
-    for (auto &helper : thread_data.thread_infos) helper.nodes = 0;
+    for (auto &helper : thread_data.thread_infos) {
+      helper->nodes.store(0, std::memory_order_relaxed);
+    }
     thread_data.stop = false;
     if (evaltrace_cancelled) thread_data.stop = true;
     thread_data.pondering = false;
@@ -66,7 +68,7 @@ inline void evaltrace(BoardState position, ThreadInfo &ti, uint64_t node_limit) 
     const int n = legal_movegen(replay, legal.data());
     for (int i = 0; i < n; ++i) {
       const Action move = legal[i];
-      if (!is_cap(replay, move) && extract_type(move) != MoveTypes::Promotion) continue;
+      if (!is_cap(replay, move)) continue;
       ++captures;
       safe_captures += SEE(replay, move, 0);
       BoardState child = replay;

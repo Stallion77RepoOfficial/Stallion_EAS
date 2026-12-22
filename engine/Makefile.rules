@@ -10,8 +10,8 @@ all: $(EXE)
 
 $(EXE): $(SOURCES) $(HEADERS) $(INCLUDED_SOURCES) $(NET) $(MAKEFILE_LIST)
 	@set -eu; engine_build="$@.tmp.$$$$"; trap 'rm -f "$$engine_build"' EXIT; \
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(ARCH_FLAGS) $(SOURCES) -o "$$engine_build" $(LDFLAGS) $(LDLIBS); \
-	if command -v $(STRIP) >/dev/null 2>&1; then $(STRIP) "$$engine_build"; fi; \
+	$(CXX) -DNDEBUG $(CPPFLAGS) $(CXXFLAGS) $(ARCH_FLAGS) $(SOURCES) -o "$$engine_build" $(LDFLAGS) $(LDLIBS); \
+	if command -v $(STRIP) >/dev/null 2>&1; then $(STRIP) $(STRIP_FLAGS) "$$engine_build"; fi; \
 	mv -f "$$engine_build" "$@"
 
 asan debug:

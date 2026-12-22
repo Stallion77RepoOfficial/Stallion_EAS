@@ -1,10 +1,11 @@
 EXE := stallion_eas_windows.exe
 CXX := x86_64-w64-mingw32-g++
-CXXFLAGS := -O3 -std=c++23 -ffast-math -pthread
-# Override with ARCH_FLAGS= for x86-64 machines without AVX2.
-ARCH_FLAGS ?= -mavx2
-LDFLAGS := -static -static-libgcc -static-libstdc++
+CXXFLAGS := -O3 -std=c++23 -ffast-math -pthread -fvisibility=hidden -fvisibility-inlines-hidden
+# Override with ARCH_FLAGS= for older x86-64 CPUs without AVX2/BMI2.
+ARCH_FLAGS ?= -march=x86-64-v3
+LDFLAGS := -static -static-libgcc -static-libstdc++ -Wl,-s
 STRIP := x86_64-w64-mingw32-strip
+STRIP_FLAGS := --strip-all
 include Makefile.rules
 .PHONY: windows
 windows: all

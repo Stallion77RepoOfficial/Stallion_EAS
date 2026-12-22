@@ -123,7 +123,6 @@ inline std::string internal_to_uci(const BoardState &, Action move) {
 
   const int src = extract_from(move);
   int dst = extract_to(move);
-  if (!is_valid_square(src) || !is_valid_square(dst)) return "0000";
 
   const int kind = extract_type(move);
   if (kind == MoveTypes::Castling && !thread_data.is_frc) {
@@ -331,7 +330,6 @@ constexpr inline bool is_cap(const BoardState &pos, Action move) noexcept {
   if (move == MoveNone || extract_type(move) == MoveTypes::Castling) return false;
   const int dst = extract_to(move);
   const int src = extract_from(move);
-  if (!is_valid_square(dst) || !is_valid_square(src)) return false;
 
   if (pos.board[dst] != Pieces::Blank) return true;
   if (extract_type(move) == MoveTypes::Promotion) return true;
@@ -341,9 +339,7 @@ constexpr inline bool is_cap(const BoardState &pos, Action move) noexcept {
 [[nodiscard]] constexpr inline int captured_piece_type(const Position &pos,
                                                        Action move) noexcept {
   if (extract_type(move) == MoveTypes::EnPassant) return PieceTypes::Pawn;
-  const int dst = extract_to(move);
-  return is_valid_square(dst) ? get_piece_type(pos.board[static_cast<size_t>(dst)])
-                              : PieceTypes::PieceNone;
+  return get_piece_type(pos.board[static_cast<size_t>(extract_to(move))]);
 }
 
 inline bool can_castle(const BoardState &pos, int king_sq, int rook_sq) noexcept {
@@ -389,29 +385,22 @@ inline void make_move(BoardState &pos, Action move) noexcept {
   const int kind = extract_type(move);
   const int moved_type = get_piece_type(moved_pc);
 
-  if (moved_pc == Pieces::Blank || get_color(moved_pc) != stm) std::exit(EXIT_FAILURE);
-  if (kind != MoveTypes::Castling &&
-      (src == dst || (pos.board[dst] && get_color(pos.board[dst]) == stm) ||
-       pos.board[dst] == Pieces::WKing + (stm ^ 1))) {
-    std::exit(EXIT_FAILURE);
-  }
-  if (kind == MoveTypes::Castling && !can_castle(pos, src, dst)) std::exit(EXIT_FAILURE);
-  if (kind == MoveTypes::Promotion &&
-      (moved_type != PieceTypes::Pawn || get_rank(dst) != (stm ? 0 : 7))) {
-    std::exit(EXIT_FAILURE);
-  }
-  if (moved_type == PieceTypes::Pawn && kind != MoveTypes::Promotion &&
-      get_rank(dst) == (stm ? 0 : 7)) {
-    std::exit(EXIT_FAILURE);
-  }
-  if (kind == MoveTypes::EnPassant) {
+  assert(moved_pc != Pieces::Blank && get_color(moved_pc) == stm);
+  assert(kind == MoveTypes::Castling ||
+         (src != dst && (!pos.board[dst] || get_color(pos.board[dst]) != stm) &&
+          pos.board[dst] != Pieces::WKing + (stm ^ 1)));
+  assert(kind != MoveTypes::Castling || can_castle(pos, src, dst));
+  assert(kind != MoveTypes::Promotion ||
+         (moved_type == PieceTypes::Pawn && get_rank(dst) == (stm ? 0 : 7)));
+  assert(moved_type != PieceTypes::Pawn || kind == MoveTypes::Promotion ||
+         get_rank(dst) != (stm ? 0 : 7));
+  assert([&]() {
+    if (kind != MoveTypes::EnPassant) return true;
     const int ep_victim = dst + (stm ? Directions::North : Directions::South);
-    if (dst != pos.ep_square || pos.board[dst] != Pieces::Blank ||
-        !is_valid_square(ep_victim) ||
-        pos.board[ep_victim] != Pieces::WPawn + (stm ^ 1)) {
-      std::exit(EXIT_FAILURE);
-    }
-  }
+    return dst == pos.ep_square && pos.board[dst] == Pieces::Blank &&
+           is_valid_square(ep_victim) &&
+           pos.board[ep_victim] == Pieces::WPawn + (stm ^ 1);
+  }());
 
   if (pos.halfmoves < UINT16_MAX) ++pos.halfmoves;
   if (stm && pos.fullmove < UINT32_MAX) ++pos.fullmove;
@@ -424,7 +413,6 @@ inline void make_move(BoardState &pos, Action move) noexcept {
   uint64_t next_hash = pos.zobrist_key ^ ep_key(pos);
   uint64_t next_pawn_hash = pos.pawn_key;
   const int opp = stm ^ 1;
-  const int own_king = get_king_pos(pos, stm);
 
   int captured_pc = Pieces::Blank;
   int captured_sq = SquareNone;
@@ -438,10 +426,13 @@ inline void make_move(BoardState &pos, Action move) noexcept {
 
     const uint64_t cap_zob = detail_pos::piece_key(captured_pc, captured_sq);
     next_hash ^= cap_zob;
-    if (get_piece_type(captured_pc) == PieceTypes::Pawn) {
+    const int cap_pt = get_piece_type(captured_pc);
+    if (cap_pt == PieceTypes::Pawn) {
       next_pawn_hash ^= cap_zob;
     } else {
       pos.non_pawn_key[opp] ^= cap_zob;
+      if (is_major_corr_piece(cap_pt)) pos.major_key ^= cap_zob;
+      if (is_minor_corr_piece(cap_pt)) pos.minor_key ^= cap_zob;
     }
   } else if (kind == MoveTypes::EnPassant) {
     --pos.material_count[opp];
@@ -476,6 +467,7 @@ inline void make_move(BoardState &pos, Action move) noexcept {
 
   if (src == pos.castling_squares[stm][Sides::Queenside] ||
       src == pos.castling_squares[stm][Sides::Kingside]) {
+    const int own_king = get_king_pos(pos, stm);
     const int wing = (src < own_king) ? Sides::Queenside : Sides::Kingside;
     detail_pos::revoke_castle_wing(pos, stm, wing, next_hash);
   }
@@ -493,13 +485,19 @@ inline void make_move(BoardState &pos, Action move) noexcept {
 
   if (moved_type == PieceTypes::Pawn) {
     next_pawn_hash ^= src_zob;
-    if (get_piece_type(placed_pc) == PieceTypes::Pawn) {
+    const int placed_pt = get_piece_type(placed_pc);
+    if (placed_pt == PieceTypes::Pawn) {
       next_pawn_hash ^= dst_zob;
     } else {
       pos.non_pawn_key[stm] ^= dst_zob;
+      if (is_major_corr_piece(placed_pt)) pos.major_key ^= dst_zob;
+      if (is_minor_corr_piece(placed_pt)) pos.minor_key ^= dst_zob;
     }
   } else {
-    pos.non_pawn_key[stm] ^= src_zob ^ dst_zob;
+    const uint64_t delta_zob = src_zob ^ dst_zob;
+    pos.non_pawn_key[stm] ^= delta_zob;
+    if (is_major_corr_piece(moved_type)) pos.major_key ^= delta_zob;
+    if (is_minor_corr_piece(moved_type)) pos.minor_key ^= delta_zob;
   }
 
   update_bb(pos, moved_pc, src, placed_pc, dst, captured_pc, captured_sq);
@@ -513,12 +511,27 @@ inline void make_move(BoardState &pos, Action move) noexcept {
   safe_TT_prefetch(next_hash);
 }
 
+inline void record_and_make_move(BoardState &pos, ThreadInfo &ti,
+                                 Action move) noexcept {
+  if (ti.game_ply >= MaxGameLen - MaxSearchPly - 2) {
+    std::move(ti.game_hist.begin() + MaxGameLen / 2, ti.game_hist.end(),
+              ti.game_hist.begin());
+    ti.game_ply -= MaxGameLen / 2;
+  }
+  StateRecord &rec = ti.game_hist[ti.game_ply];
+  rec = {};
+  rec.position_key = pos.zobrist_key;
+  rec.played_move = move;
+  rec.piece_moved = pos.board[extract_from(move)];
+  if (ti.game_ply + 1 < MaxGameLen) ++ti.game_ply;
+  make_move(pos, move);
+}
+
 inline bool is_pseudo_legal(const BoardState &pos, Action move,
                             uint64_t checkers) noexcept {
   if (move == MoveNone) return false;
   const int src = extract_from(move);
   const int dst = extract_to(move);
-  if (!is_valid_square(src) || !is_valid_square(dst)) return false;
 
   const int stm = pos.color;
   const int kind = extract_type(move);
@@ -557,8 +570,7 @@ inline bool is_pseudo_legal(const BoardState &pos, Action move,
     const int king_sq = get_king_pos(pos, stm);
     if (!is_valid_square(king_sq)) return false;
     const int checker_sq = get_lsb(checkers);
-    const uint64_t evasion_mask = BetweenBBs[king_sq][checker_sq] | (1ULL << checker_sq);
-    if (!(evasion_mask & (1ULL << dst))) return false;
+    if (!(BetweenBBs[king_sq][checker_sq] & (1ULL << dst))) return false;
   }
 
   const uint64_t occ = pos.colors_bb[0] | pos.colors_bb[1];
@@ -600,7 +612,6 @@ inline bool is_legal(const BoardState &pos, Action move,
   if (move == MoveNone) return false;
   const int src = extract_from(move);
   const int dst = extract_to(move);
-  if (!is_valid_square(src) || !is_valid_square(dst)) return false;
 
   const int stm = pos.color;
   const int pc = pos.board[src];

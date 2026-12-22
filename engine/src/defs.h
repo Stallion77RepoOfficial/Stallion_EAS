@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cinttypes>
@@ -81,6 +82,14 @@ inline constexpr std::array<uint8_t, 4> PromoPieceTypes{
 
 [[nodiscard]] constexpr int get_piece_type(int code) noexcept {
   return static_cast<int>(static_cast<unsigned>(code) >> 1U);
+}
+
+[[nodiscard]] constexpr bool is_minor_corr_piece(int pt) noexcept {
+  return pt == PieceTypes::Knight || pt == PieceTypes::Bishop || pt == PieceTypes::King;
+}
+
+[[nodiscard]] constexpr bool is_major_corr_piece(int pt) noexcept {
+  return pt == PieceTypes::Rook || pt == PieceTypes::Queen || pt == PieceTypes::King;
 }
 
 namespace detail {
@@ -170,6 +179,8 @@ struct Position {
   uint64_t zobrist_key{0};
   uint64_t pawn_key{0};
   std::array<uint64_t, 2> non_pawn_key{};
+  uint64_t major_key{0};
+  uint64_t minor_key{0};
   std::array<uint8_t, 64> board{};
   std::array<uint64_t, 2> colors_bb{};
   std::array<uint64_t, 7> pieces_bb{};
@@ -193,12 +204,11 @@ struct GameHistory {
   int32_t static_eval{0};
 };
 
-inline constexpr int BucketEntries = 3;
+inline constexpr int BucketEntries = 4;
 inline constexpr int MaxAge = 32;
 inline constexpr int MaxLowPlyHistDepth = 8;
 
 struct TTEntry {
-  uint32_t position_key{0};
   int16_t static_eval{0};
   int16_t score{0};
   Move best_move{MoveNone};
@@ -216,9 +226,39 @@ struct TTEntry {
   }
 };
 
-struct TTBucket {
-  std::array<TTEntry, BucketEntries> entries{};
-  int16_t padding{0};
+struct TTSlot {
+  std::atomic<uint64_t> key{0};
+  std::atomic<uint64_t> data{0};
+};
+static_assert(sizeof(TTSlot) == 16);
+
+struct alignas(64) TTBucket {
+  std::array<TTSlot, BucketEntries> entries{};
+};
+static_assert(sizeof(TTBucket) == 64);
+
+struct TranspositionTable {
+  std::unique_ptr<TTBucket[]> buckets;
+  uint64_t count{0};
+
+  [[nodiscard]] bool empty() const noexcept { return !buckets || count == 0; }
+  [[nodiscard]] uint64_t size() const noexcept { return count; }
+  TTBucket &operator[](size_t idx) noexcept { return buckets[idx]; }
+  const TTBucket &operator[](size_t idx) const noexcept { return buckets[idx]; }
+
+  void resize(uint64_t bucket_count) {
+    buckets = std::make_unique<TTBucket[]>(bucket_count);
+    count = bucket_count;
+  }
+
+  void clear() noexcept {
+    for (uint64_t i = 0; i < count; ++i) {
+      for (TTSlot &slot : buckets[i].entries) {
+        slot.key.store(0ULL, std::memory_order_relaxed);
+        slot.data.store(0ULL, std::memory_order_relaxed);
+      }
+    }
+  }
 };
 
 struct RootAction {
@@ -290,6 +330,10 @@ inline constexpr size_t NNUE_FEATURES_PER_PIECE = 64;
 inline constexpr size_t NNUE_INPUT_SIZE = NNUE_KING_BUCKETS * NNUE_FEATURES_PER_KING_BUCKET;
 inline constexpr size_t NNUE_HIDDEN_SIZE = 4096;
 inline constexpr size_t NNUE_OUTPUT_BUCKETS = 16;
+inline constexpr size_t NNUE_DEEP_SLICE = 256;
+inline constexpr size_t NNUE_L2_INPUT_SIZE = NNUE_DEEP_SLICE * 2;
+inline constexpr size_t NNUE_L2_SIZE = 16;
+inline constexpr size_t NNUE_L3_SIZE = 32;
 // One active piece feature per occupied board square.
 inline constexpr int NNUE_FEATURE_SLOTS = 64;
 
@@ -507,6 +551,11 @@ extern int NormalizationFactor;
 extern int NnueEvalScale;
 extern int HalfmoveScaleMax;
 extern int Contempt;
+extern int AttackBonus;
+extern int SacrificeBias;
+extern int ChaosMultiPV;
+extern int ChaosMargin;
+extern int ChaosTemp;
 extern std::array<int, 7> SeeValues;
 extern std::array<int, 7> MaterialValues;
 
@@ -517,6 +566,8 @@ extern int CorrDeltaMax;
 extern int CorrCont1EvalPct;
 extern int CorrCont2EvalPct;
 extern int CorrCont2UpdPct;
+extern int CorrMajorEvalPct;
+extern int CorrMinorEvalPct;
 
 extern int HistBonus;
 extern int HistMax;

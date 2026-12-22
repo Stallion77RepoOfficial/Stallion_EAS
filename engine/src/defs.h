@@ -1,16 +1,13 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
-#include <chrono>
-#include <cinttypes>
+#include <cmath>
 #include <cstdint>
-#include <iterator>
 #include <memory>
 #include <random>
-#include <string>
+#include <string_view>
 #include <vector>
 
 namespace Colors {
@@ -33,6 +30,7 @@ enum : uint8_t {
   WKing = 12,
   BKing = 13
 };
+inline constexpr std::string_view Letters = "  PpNnBbRrQqKk";
 }  // namespace Pieces
 
 namespace PieceTypes {
@@ -55,8 +53,6 @@ namespace Directions {
 enum : int8_t {
   North = 8,
   South = -8,
-  East = 1,
-  West = -1,
   Northeast = 9,
   Southeast = -7,
   Northwest = 7,
@@ -110,8 +106,8 @@ using MultiArray = typename detail::NestedArray<Elem, Dims...>::Type;
 // Distinct normal from/to pairs: P * (64 - P) <= 64^2 / 4.
 // Eight promotion-rank pawns add at most 3 extra variants on 3 targets,
 // and castling adds at most two moves to friendly-rook squares.
-inline constexpr int ListSize = (1 << 10) + 72 + 2;
-inline constexpr int16_t GameSize = 2000;
+inline constexpr int MaxMoves = (1 << 10) + 72 + 2;
+inline constexpr int MaxGameLen = 2000;
 inline constexpr int32_t MateScore = 32000;
 inline constexpr int32_t ScoreNone = -32001;
 inline constexpr int32_t TB_WIN_SCORE = 20000;
@@ -121,8 +117,8 @@ inline constexpr Move MoveNone = 0U;
 inline constexpr int SquareNone = 255;
 
 struct MoveInfo {
-  std::array<Move, ListSize> moves{};
-  std::array<int, ListSize> scores{};
+  std::array<Move, MaxMoves> moves{};
+  std::array<int, MaxMoves> scores{};
   uint16_t len{0};
 };
 
@@ -131,8 +127,8 @@ struct MoveBuffers {
   MoveInfo captures;
   MoveInfo quiets;
   MoveInfo bad_captures;
-  std::array<Move, ListSize> quiet_history{};
-  std::array<Move, ListSize> capture_history{};
+  std::array<Move, MaxMoves> quiet_history{};
+  std::array<Move, MaxMoves> capture_history{};
 };
 
 class MoveBufferPool {
@@ -140,14 +136,6 @@ class MoveBufferPool {
   size_t active_depth_{0};
 
  public:
-  MoveBufferPool() = default;
-  // Helper threads own their scratch storage; it is never shared or copied.
-  MoveBufferPool(const MoveBufferPool &) {}
-  MoveBufferPool &operator=(const MoveBufferPool &) {
-    assert(active_depth_ == 0);
-    return *this;
-  }
-
   MoveBuffers &acquire() {
     if (active_depth_ == pool_slots_.size()) {
       pool_slots_.push_back(std::make_unique<MoveBuffers>());
@@ -184,7 +172,6 @@ struct Position {
   std::array<uint8_t, 64> board{};
   std::array<uint64_t, 2> colors_bb{};
   std::array<uint64_t, 7> pieces_bb{};
-  std::array<uint8_t, 10> material_count{};
   MultiArray<uint8_t, 2, 2> castling_squares{};
   uint8_t ep_square{SquareNone};
   uint8_t color{Colors::White};
@@ -192,12 +179,12 @@ struct Position {
   uint32_t fullmove{1};
 };
 
-inline constexpr int MaxSearchDepth = 256;
+inline constexpr int MaxSearchPly = 256;
 inline constexpr int MaxRootDepth = 246;
-inline constexpr int MateThreshold = MateScore - MaxSearchDepth;
+inline constexpr int MateThreshold = MateScore - MaxSearchPly;
 inline constexpr int MaxEval = TB_WIN_SCORE - 1;
 
-struct GameHistory {
+struct StateRecord {
   uint64_t position_key{0};
   Move played_move{MoveNone};
   uint8_t piece_moved{Pieces::Blank};
@@ -207,6 +194,7 @@ struct GameHistory {
 inline constexpr int BucketEntries = 4;
 inline constexpr int MaxAge = 32;
 inline constexpr int MaxLowPlyHistDepth = 8;
+inline constexpr size_t CorrHistSize = 16384;
 
 struct TTEntry {
   int16_t static_eval{0};
@@ -241,14 +229,16 @@ struct TranspositionTable {
   std::unique_ptr<TTBucket[]> buckets;
   uint64_t count{0};
 
-  [[nodiscard]] bool empty() const noexcept { return !buckets || count == 0; }
-  [[nodiscard]] uint64_t size() const noexcept { return count; }
-  TTBucket &operator[](size_t idx) noexcept { return buckets[idx]; }
-  const TTBucket &operator[](size_t idx) const noexcept { return buckets[idx]; }
+  // Bucket of a position key; the high bits of the key select it.
+  TTBucket &bucket(uint64_t hash) noexcept {
+    return buckets[static_cast<uint64_t>((static_cast<unsigned __int128>(hash) * count) >> 64)];
+  }
 
-  void resize(uint64_t bucket_count) {
-    buckets = std::make_unique<TTBucket[]>(bucket_count);
-    count = bucket_count;
+  // Frees the old table first, so that both never exist at once.
+  void resize(int megabytes) {
+    buckets.reset();
+    count = static_cast<uint64_t>(megabytes) * 1024 * 1024 / sizeof(TTBucket);
+    buckets = std::make_unique<TTBucket[]>(count);
   }
 
   void clear() noexcept {
@@ -261,17 +251,10 @@ struct TranspositionTable {
   }
 };
 
-struct RootAction {
+struct RootMove {
   Move move{MoveNone};
   uint64_t nodes{0};
 };
-
-using Action = Move;
-using BoardState = Position;
-using StateRecord = GameHistory;
-inline constexpr int MaxActions = ListSize;
-inline constexpr int MaxSearchPly = MaxSearchDepth;
-inline constexpr int MaxGameLen = GameSize;
 
 namespace Random {
 inline thread_local std::mt19937 rd(std::random_device{}());
@@ -280,12 +263,6 @@ inline thread_local std::mt19937 rd(std::random_device{}());
 [[nodiscard]] constexpr uint8_t get_color(uint8_t code) noexcept {
   return static_cast<uint8_t>(code & 1U);
 }
-
-[[nodiscard]] constexpr bool is_valid_square(int sq) noexcept {
-  return static_cast<unsigned>(sq) < 64U;
-}
-
-void safe_printf(const char *fmt, ...);
 
 [[nodiscard]] constexpr Move pack_move(uint8_t src, uint8_t dst,
                                        uint8_t kind = MoveTypes::Normal) noexcept {
@@ -321,21 +298,6 @@ void safe_printf(const char *fmt, ...);
 [[nodiscard]] constexpr uint8_t extract_type(Move encoded) noexcept {
   return static_cast<uint8_t>(encoded & 0x03U);
 }
-
-// NNUE input layout: king bucket, piece code, square.
-inline constexpr size_t NNUE_KING_BUCKETS = 32;
-inline constexpr size_t NNUE_FEATURES_PER_KING_BUCKET = 12 * 64;
-inline constexpr size_t NNUE_FEATURES_PER_COLOR = 6 * 64;
-inline constexpr size_t NNUE_FEATURES_PER_PIECE = 64;
-inline constexpr size_t NNUE_INPUT_SIZE = NNUE_KING_BUCKETS * NNUE_FEATURES_PER_KING_BUCKET;
-inline constexpr size_t NNUE_HIDDEN_SIZE = 4096;
-inline constexpr size_t NNUE_OUTPUT_BUCKETS = 16;
-inline constexpr size_t NNUE_DEEP_SLICE = 256;
-inline constexpr size_t NNUE_L2_INPUT_SIZE = NNUE_DEEP_SLICE * 2;
-inline constexpr size_t NNUE_L2_SIZE = 16;
-inline constexpr size_t NNUE_L3_SIZE = 32;
-// One active piece feature per occupied board square.
-inline constexpr int NNUE_FEATURE_SLOTS = 64;
 
 [[nodiscard]] constexpr uint16_t get_zobrist_key(uint8_t code, uint8_t sq) noexcept {
   return static_cast<uint16_t>((static_cast<unsigned>(code - 2U) << 6U) + sq);
@@ -543,138 +505,160 @@ inline constexpr std::array<uint64_t, 778> zobrist_keys{
     0x71FDDF9EF5B5DEF6ULL, 0xD4D61614CC333541ULL
 };
 
-// Runtime-configurable engine options (defined in uci.h).
-extern MultiArray<int, MaxSearchDepth + 1, MaxActions> LMRTable;
-void init_LMR() noexcept;
+// Every tunable once: name (also its UCI option name), default, minimum, maximum.
+#define STALLION_EVAL_TUNABLES(X)       \
+  X(NormalizationFactor, 195, 50, 500)  \
+  X(NnueEvalScale, 100, 25, 300)        \
+  X(HalfmoveScaleMax, 200, 100, 400)    \
+  X(Contempt, 0, -200, 200)             \
+  X(AttackBonus, 0, 0, 300)             \
+  X(SacrificeBias, 0, 0, 300)           \
+  X(ChaosMultiPV, 1, 1, 16)             \
+  X(ChaosMargin, 0, 0, 300)             \
+  X(ChaosTemp, 0, 0, 200)
 
-extern int NormalizationFactor;
-extern int NnueEvalScale;
-extern int HalfmoveScaleMax;
-extern int Contempt;
-extern int AttackBonus;
-extern int SacrificeBias;
-extern int ChaosMultiPV;
-extern int ChaosMargin;
-extern int ChaosTemp;
-extern std::array<int, 7> SeeValues;
-extern std::array<int, 7> MaterialValues;
+#define STALLION_SEARCH_TUNABLES(X)             \
+  /* Correction History */                      \
+  X(CorrWeight, 35, 0, 200)                     \
+  X(CorrHistMax, 1024, 64, 4096)                \
+  X(CorrDeltaDiv, 8, 1, 64)                     \
+  X(CorrDeltaMax, 256, 16, 1024)                \
+  X(CorrCont1EvalPct, 75, 0, 200)               \
+  X(CorrCont2EvalPct, 50, 0, 200)               \
+  X(CorrCont2UpdPct, 75, 0, 200)                \
+  X(CorrMajorEvalPct, 60, 0, 200)               \
+  X(CorrMinorEvalPct, 60, 0, 200)               \
+  /* History & Move Ordering */                 \
+  X(HistBonus, 251, 50, 800)                    \
+  X(HistMax, 2425, 500, 8000)                   \
+  X(HistGravityMax, 16384, 2048, 32000)         \
+  X(HistDepthBoostMargin, 125, 0, 500)          \
+  X(HistCont4UpdPct, 50, 0, 200)                \
+  X(LowPlyHistDepth, 4, 0, MaxLowPlyHistDepth)  \
+  X(LowPlyDecayDiv, 4, 1, 16)                   \
+  X(LowPlyHistMult, 2, 0, 16)                   \
+  X(Killer2Offset, 1000, 0, 10000)              \
+  X(CounterMoveBonus, 8000, 0, 50000)           \
+  X(PawnPushRank7Bonus, 14000, 0, 50000)        \
+  X(PawnPushRank6Bonus, 7000, 0, 50000)         \
+  X(MvvLvaVictimMult, 100, 10, 500)             \
+  /* Transposition Table */                     \
+  X(TtAgePenalty, 8, 0, 64)                     \
+  X(TtPvBonus, 2, 0, 16)                        \
+  X(TtReplaceDepthMargin, 4, 0, 16)             \
+  X(TtHalfmoveLimit, 90, 50, 120)               \
+  /* QSearch / SEE */                           \
+  X(DeltaMarginBase, 180, 0, 600)               \
+  X(QSearchCheckSeeMargin, -107, -500, 100)     \
+  X(QSearchCapSeeMargin, -15, -300, 100)        \
+  X(MainCapSeeMargin, -107, -500, 100)          \
+  /* Null Move Pruning */                       \
+  X(NMPMinDepth, 1, 1, 6)                       \
+  X(NMPBase, 4, 1, 10)                          \
+  X(NMPDepthDiv, 4, 1, 32)                      \
+  X(NMPEvalDiv, 209, 50, 600)                   \
+  X(NMPEvalMaxRed, 3, 1, 8)                     \
+  X(NMPVerifyDepth, 12, 4, 24)                  \
+  X(NMPVerifyPct, 75, 25, 100)                  \
+  /* RFP / Razoring / IIR */                    \
+  X(RFPMargin, 70, 20, 200)                     \
+  X(RFPMaxDepth, 10, 1, 16)                     \
+  X(RFPTtPvMargin, 25, 0, 150)                  \
+  X(RazorMargin, 140, 50, 500)                  \
+  X(RazorMaxDepth, 3, 0, 8)                     \
+  X(IIRMinDepth, 4, 1, 12)                      \
+  /* ProbCut */                                 \
+  X(ProbCutMargin, 191, 50, 500)                \
+  X(ProbCutMinDepth, 5, 2, 12)                  \
+  X(ProbCutTtDepthMargin, 4, 0, 10)             \
+  X(ProbCutReduction, 4, 1, 8)                  \
+  /* LMP / Futility / History / SEE Pruning */  \
+  X(LMPBase, 3, 1, 16)                          \
+  X(LMPDepth, 8, 1, 16)                         \
+  X(LmpImprDiv, 1, 1, 8)                        \
+  X(LmpNoImprDiv, 2, 1, 8)                      \
+  X(FPDepth, 7, 1, 12)                          \
+  X(FPMargin1, 80, 10, 300)                     \
+  X(FPMargin2, 75, 10, 300)                     \
+  X(HistPruneDepth, 5, 0, 10)                   \
+  X(HistPruneThreshold, 1200, 0, 10000)         \
+  X(SeePruningDepth, 9, 0, 16)                  \
+  X(SeePruningQuietMargin, -65, -300, 0)        \
+  X(SeePruningNoisyMargin, -15, -200, 50)       \
+  /* Extensions & LMR */                        \
+  X(SEDepth, 7, 4, 16)                          \
+  X(SETtDepthMargin, 3, 1, 8)                   \
+  X(SEBetaDepthFactor, 150, 0, 400)             \
+  X(SEDoubleExtMargin, 14, 0, 100)              \
+  X(SETripleExtMargin, 125, 20, 400)            \
+  X(HistExtThreshold, 18000, 1000, 20000)       \
+  X(HistExtMinDepth, 4, 1, 12)                  \
+  X(MaxExtBudget, 10, 1, 20)                    \
+  X(LMRMinDepth, 2, 1, 8)                       \
+  X(LMRBase, 6, 0, 20)                          \
+  X(LMRRatio, 15, 4, 64)                        \
+  X(LMRHistoryDiv, 10240, 512, 16384)           \
+  X(LMRCapHistoryDiv, 6144, 512, 16384)         \
+  X(LMRAdvPawnRed, 2, 0, 8)                     \
+  /* Aspiration Windows */                      \
+  X(AspStartWindow, 15, 4, 100)                 \
+  X(AspMinDepth, 6, 2, 16)                      \
+  X(AspMinDelta, 24, 4, 100)                    \
+  X(AspDeltaPct, 150, 50, 400)                  \
+  X(AspWidenPct, 50, 10, 200)                   \
+  X(AspMinHalfWin, 26, 5, 100)                  \
+  X(AspHalfWinOffset, 15, 0, 100)               \
+  X(AspThreadSpread, 8, 0, 50)                  \
+  /* Time Management & Opening Book */          \
+  X(NodeTmFactor1, 108, 50, 200)                \
+  X(NodeTmFactor2, 134, 50, 250)                \
+  X(BmFactor1, 109, 50, 200)                    \
+  X(BmMinFactor, 75, 10, 150)                   \
+  X(BmStabilityStep, 6, 0, 25)                  \
+  X(TmReserveMax, 30, 0, 500)                   \
+  X(TmReservePct, 10, 0, 50)                    \
+  X(TmBaseDiv, 22, 5, 60)                       \
+  X(TmIncPct, 82, 0, 150)                       \
+  X(TmOpeningMoves, 20, 1, 60)                  \
+  X(TmOpeningPct, 80, 20, 200)                  \
+  X(TmMidgameMoves, 40, 10, 100)                \
+  X(TmMidgamePct, 110, 20, 200)                 \
+  X(TmEndgamePct, 100, 20, 200)                 \
+  X(TmMaxAllocMult, 300, 100, 1000)             \
+  X(TmMaxUsablePct, 70, 10, 99)                 \
+  X(TmSoftExtDiv, 8, 1, 32)                     \
+  X(TmMinOptPct, 55, 1, 100)                    \
+  X(FailLowTimePct, 45, 0, 200)                 \
+  X(EvalDropThreshold, 15, 1, 100)              \
+  X(BmStableCount, 3, 1, 10)                    \
+  X(EvalScaleSlope, 10, 0, 50)                  \
+  X(EvalScaleMin, 92, 50, 100)                  \
+  X(EvalScaleMax, 155, 100, 250)                \
+  X(FailLowEvalScale, 125, 50, 300)             \
+  X(BmChangeTimeScale, 115, 50, 300)            \
+  X(BookRepeatSkipPct, 50, 0, 100)
 
-extern int CorrWeight;
-extern int CorrHistMax;
-extern int CorrDeltaDiv;
-extern int CorrDeltaMax;
-extern int CorrCont1EvalPct;
-extern int CorrCont2EvalPct;
-extern int CorrCont2UpdPct;
-extern int CorrMajorEvalPct;
-extern int CorrMinorEvalPct;
+#define STALLION_DEFINE_TUNABLE(name, value, lo, hi) inline int name = value;
+STALLION_EVAL_TUNABLES(STALLION_DEFINE_TUNABLE)
+STALLION_SEARCH_TUNABLES(STALLION_DEFINE_TUNABLE)
+#undef STALLION_DEFINE_TUNABLE
 
-extern int HistBonus;
-extern int HistMax;
-extern int HistGravityMax;
-extern int HistDepthBoostMargin;
-extern int HistCont4UpdPct;
-extern int LowPlyHistDepth;
-extern int LowPlyDecayDiv;
-extern int LowPlyHistMult;
-extern int Killer2Offset;
-extern int CounterMoveBonus;
-extern int PawnPushRank7Bonus;
-extern int PawnPushRank6Bonus;
-extern int MvvLvaVictimMult;
+// Piece values indexed by PieceTypes.
+inline std::array<int, 7> SeeValues{0, 100, 460, 465, 680, 1300, 10000};
+inline std::array<int, 7> MaterialValues{0, 105, 320, 330, 520, 950, 10000};
 
-extern int TtAgePenalty;
-extern int TtPvBonus;
-extern int TtReplaceDepthMargin;
-extern int TtHalfmoveLimit;
+inline MultiArray<int, MaxSearchPly + 1, MaxMoves> LMRTable{};
 
-extern int DeltaMarginBase;
-extern int QSearchCheckSeeMargin;
-extern int QSearchCapSeeMargin;
-extern int MainCapSeeMargin;
-
-extern int NMPMinDepth;
-extern int NMPBase;
-extern int NMPDepthDiv;
-extern int NMPEvalDiv;
-extern int NMPEvalMaxRed;
-extern int NMPVerifyDepth;
-extern int NMPVerifyPct;
-
-extern int RFPMargin;
-extern int RFPMaxDepth;
-extern int RFPTtPvMargin;
-extern int RazorMargin;
-extern int RazorMaxDepth;
-extern int IIRMinDepth;
-
-extern int ProbCutMargin;
-extern int ProbCutMinDepth;
-extern int ProbCutTtDepthMargin;
-extern int ProbCutReduction;
-
-extern int LMPBase;
-extern int LMPDepth;
-extern int LmpImprDiv;
-extern int LmpNoImprDiv;
-extern int FPDepth;
-extern int FPMargin1;
-extern int FPMargin2;
-extern int HistPruneDepth;
-extern int HistPruneThreshold;
-extern int SeePruningDepth;
-extern int SeePruningQuietMargin;
-extern int SeePruningNoisyMargin;
-
-extern int SEDepth;
-extern int SETtDepthMargin;
-extern int SEBetaDepthFactor;
-extern int SEDoubleExtMargin;
-extern int SETripleExtMargin;
-extern int HistExtThreshold;
-extern int HistExtMinDepth;
-extern int MaxExtBudget;
-
-extern int LMRMinDepth;
-extern int LMRBase;
-extern int LMRRatio;
-extern int LMRHistoryDiv;
-extern int LMRCapHistoryDiv;
-extern int LMRAdvPawnRed;
-
-extern int AspStartWindow;
-extern int AspMinDepth;
-extern int AspMinDelta;
-extern int AspDeltaPct;
-extern int AspWidenPct;
-extern int AspMinHalfWin;
-extern int AspHalfWinOffset;
-extern int AspThreadSpread;
-
-extern int NodeTmFactor1;
-extern int NodeTmFactor2;
-extern int BmFactor1;
-extern int BmMinFactor;
-extern int BmStabilityStep;
-extern int TmReserveMax;
-extern int TmReservePct;
-extern int TmBaseDiv;
-extern int TmIncPct;
-extern int TmOpeningMoves;
-extern int TmOpeningPct;
-extern int TmMidgameMoves;
-extern int TmMidgamePct;
-extern int TmEndgamePct;
-extern int TmMaxAllocMult;
-extern int TmMaxUsablePct;
-extern int TmSoftExtDiv;
-extern int TmMinOptPct;
-extern int FailLowTimePct;
-extern int EvalDropThreshold;
-extern int BmStableCount;
-extern int EvalScaleSlope;
-extern int EvalScaleMin;
-extern int EvalScaleMax;
-extern int FailLowEvalScale;
-extern int BmChangeTimeScale;
-extern int BookRepeatSkipPct;
+// Logarithmic late-move reductions, 1024 = one ply.
+inline void init_LMR() noexcept {
+  const double offset = static_cast<double>(LMRBase) * 0.1;
+  const double denom = static_cast<double>(LMRRatio) * 0.1;
+  for (int d = 0; d <= MaxSearchPly; ++d) {
+    const double log_d = std::log1p(static_cast<double>(d));
+    for (int m = 0; m < MaxMoves; ++m) {
+      const double log_m = std::log1p(static_cast<double>(m));
+      const double reduction = offset + (log_d * log_m) / denom;
+      LMRTable[d][m] = static_cast<int>(reduction * 1024.0 + 0.5);
+    }
+  }
+}

@@ -1,165 +1,239 @@
 #pragma once
-#include "search.h"
+
 #include "sbin_format.h"
-#include <fstream>
-#include <bit>
-#include <charconv>
-#include <cmath>
-#include <climits>
+#include "search.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
-#include <stdexcept>
+#include <variant>
+#include <vector>
 
-static_assert(std::endian::native == std::endian::little, "SBIN requires little endian storage");
+namespace detail_selfplay {
 
-// Native generator shares the exact board, NNUE and search used in UCI games.
-inline PackedPosition selfplay_pack(const BoardState &p, int cp) {
-  PackedPosition r{};
-  r.occupied = p.colors_bb[0] | p.colors_bb[1];
-  uint64_t occ = r.occupied;
-  int index = 0;
-  while (occ) {
-    const int sq = get_lsb(occ); occ &= occ - 1;
-    r.pieces[index / 2] |= uint8_t(p.board[sq] << ((index % 2) * 4));
-    ++index;
+struct Options {
+  uint64_t games = 100;
+  uint64_t nodes = 1000;
+  uint64_t seed = 1;
+  uint64_t stride = 1;       // distance between the seeds of two games
+  uint64_t max_moves = 160;  // longer games have no result and are dropped
+  int depth = MaxRootDepth;
+  int opening_min = 4;       // random moves of each side before the first search
+  int opening_max = 8;
+  double random_chance = 0;  // share of searched moves replaced by random ones
+  std::string output;
+  std::string book;          // starting positions, one FEN per line
+};
+
+inline Options parse_options(const std::vector<std::string> &args) {
+  Options options;
+  const struct {
+    std::string_view name;
+    std::variant<uint64_t *, int *, double *, std::string *> value;
+  } known[] = {
+      {"--games", &options.games},
+      {"--nodes", &options.nodes},
+      {"--seed", &options.seed},
+      {"--stride", &options.stride},
+      {"--max-moves", &options.max_moves},
+      {"--depth", &options.depth},
+      {"--opening-min", &options.opening_min},
+      {"--opening-max", &options.opening_max},
+      {"--random-chance", &options.random_chance},
+      {"--output", &options.output},
+      {"--book", &options.book},
+  };
+  const auto read = [](const std::string &text, auto *value) {
+    using Value = std::remove_pointer_t<decltype(value)>;
+    if constexpr (std::is_same_v<Value, std::string>) {
+      *value = text;
+      return true;
+    } else if constexpr (std::is_same_v<Value, double>) {
+      char *end = nullptr;
+      *value = std::strtod(text.c_str(), &end);
+      return !text.empty() && *end == '\0';
+    } else {
+      return parse_int(text, *value);
+    }
+  };
+
+  for (size_t i = 1; i < args.size(); i += 2) {
+    const auto option = std::find_if(std::begin(known), std::end(known),
+                                     [&](const auto &item) { return item.name == args[i]; });
+    if (option == std::end(known)) throw std::runtime_error("unknown option " + args[i]);
+    if (i + 1 == args.size() ||
+        !std::visit([&](auto *value) { return read(args[i + 1], value); }, option->value)) {
+      throw std::runtime_error("invalid value for " + args[i]);
+    }
   }
-  r.flags = p.color;
-  for (int color = 0; color < 2; ++color)
-    for (int side = 0; side < 2; ++side)
-      if (p.castling_squares[color][side] != SquareNone)
-        r.flags |= int64_t(1) << (1 + color * 2 + (side == Sides::Queenside));
-  r.ep_file = p.ep_square == SquareNone ? 0 : get_file(p.ep_square) + 1;
-  r.halfmove = p.halfmoves; r.fullmove = p.fullmove; r.eval = cp;
-  return r;
+  if (!options.games || !options.nodes || !options.stride || !options.max_moves ||
+      options.max_moves > INT32_MAX || options.depth < 1 || options.depth > MaxRootDepth ||
+      options.opening_min < 0 || options.opening_min > options.opening_max ||
+      options.opening_max > INT32_MAX / 2 || options.random_chance < 0 ||
+      options.random_chance > 1 || options.output.empty()) {
+    throw std::runtime_error("invalid options");
+  }
+  return options;
 }
 
-inline int native_selfplay(const std::vector<std::string_view> &args, ThreadInfo &ti) {
+inline std::vector<std::string> read_lines(const std::string &path) {
+  std::ifstream file(path);
+  std::vector<std::string> lines;
+  for (std::string line; std::getline(file, line);) {
+    if (!line.empty()) lines.push_back(line);
+  }
+  if (lines.empty()) throw std::runtime_error("no positions in " + path);
+  return lines;
+}
+
+struct Game {
+  std::vector<PackedPosition> records;
+  int result = -1;  // label for White, or -1 if the game was not finished
+  const char *reason = "";
+};
+
+// Result and reason of a position in which the game is over.
+inline bool is_over(const Position &pos, int legal_count, unsigned repetitions, Game &game) {
+  if (legal_count == 0 && get_checkers(pos)) {
+    game.result = pos.color == Colors::White ? 0 : 65535;
+    game.reason = "mate";
+  } else if (legal_count == 0) {
+    game.result = 32768;
+    game.reason = "stalemate";
+  } else if (material_draw(pos) || pos.halfmoves >= 100 || repetitions >= 3) {
+    game.result = 32768;
+    game.reason = "draw";
+  }
+  return game.result >= 0;
+}
+
+struct Totals {
+  uint64_t completed = 0;
+  uint64_t discarded = 0;
+  uint64_t positions = 0;
+  uint64_t searches = 0;
+  uint64_t searched_nodes = 0;
+};
+
+inline Game play_game(const Options &options, const std::vector<std::string> &book,
+                      uint64_t seed, ThreadInfo &ti, Totals &totals) {
+  std::mt19937_64 rng(seed);
+  new_game(ti);
+  ti.game_ply = 0;
+  Position pos;
+  if (!set_board(pos, book.empty() ? StartFen : book[rng() % book.size()])) {
+    throw std::runtime_error("invalid starting position");
+  }
+  uint64_t random_plies = 0;
+  if (book.empty()) {
+    random_plies = 2 * static_cast<uint64_t>(std::uniform_int_distribution<int>(
+                           options.opening_min, options.opening_max)(rng));
+  }
+
+  Game game;
+  std::unordered_map<uint64_t, unsigned> repetitions;
+  std::unordered_set<uint64_t> recorded;
+  for (uint64_t ply = 0;; ++ply) {
+    std::array<Move, MaxMoves> legal;
+    const int count = legal_movegen(pos, legal.data());
+    if (is_over(pos, count, ++repetitions[pos.zobrist_key], game)) return game;
+    if (ply == options.max_moves * 2) return game;
+    if (ply < random_plies) {
+      record_and_make_move(pos, ti, legal[rng() % count]);
+      continue;
+    }
+
+    thread_data.stop = false;
+    search_position(pos, ti);
+    ++totals.searches;
+    totals.searched_nodes += ti.nodes;
+
+    const int score = ti.best_scores[0];
+    if (score != ScoreNone && recorded.insert(pos.zobrist_key).second) {
+      const int cp = std::abs(score) < MateThreshold ? score : (score > 0 ? 2000 : -2000);
+      PackedPosition &record = game.records.emplace_back(pack_position(pos));
+      record.eval = pos.color == Colors::White ? cp : -cp;
+    }
+    const bool random_move =
+        std::generate_canonical<double, 53>(rng) < options.random_chance;
+    record_and_make_move(pos, ti, random_move ? legal[rng() % count] : ti.best_moves[0]);
+  }
+}
+
+}  // namespace detail_selfplay
+
+// Writes the positions of games of the engine against itself, searched exactly as
+// in UCI games, and reports the totals as JSON. The .games file names the seed,
+// first record, record count, result and end of every game.
+inline int selfplay(const std::vector<std::string> &args) {
+  using namespace detail_selfplay;
   try {
-    uint64_t games = 100, nodes = 1000, seed = 1, stride = 1, max_moves = 160;
-    int depth = MaxRootDepth, opening_min = 4, opening_max = 8;
-    double random_chance = 0;
-    std::string output, book;
-    for (size_t i = 2; i < args.size(); i += 2) {
-      if (i + 1 == args.size()) throw std::runtime_error("Missing selfplay option value");
-      const std::string key(args[i]), value(args[i + 1]);
-      if (key == "--output") output = value;
-      else if (key == "--book") book = value;
-      else if (key == "--random-chance") {
-        size_t end = 0; random_chance = std::stod(value, &end);
-        if (end != value.size() || !std::isfinite(random_chance) || random_chance < 0 || random_chance > 1)
-          throw std::runtime_error("Invalid random chance");
-      } else {
-        uint64_t n = 0;
-        auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), n);
-        if (error != std::errc() || end != value.data() + value.size()) throw std::runtime_error("Invalid integer option");
-        if (key == "--games") games = n;
-        else if (key == "--nodes") nodes = n;
-        else if (key == "--seed") seed = n;
-        else if (key == "--stride") stride = n;
-        else if (key == "--max-moves") max_moves = n;
-        else if (key == "--depth" || key == "--opening-min" || key == "--opening-max") {
-          if (n > INT_MAX) throw std::runtime_error("Integer option exceeds representation");
-          if (key == "--depth") depth = int(n);
-          else if (key == "--opening-min") opening_min = int(n);
-          else opening_max = int(n);
-        } else throw std::runtime_error("Unknown selfplay option: " + key);
-      }
+    const Options options = parse_options(args);
+    std::vector<std::string> book;
+    if (!options.book.empty()) book = read_lines(options.book);
+
+    const std::string partial = options.output + ".partial";
+    if (std::filesystem::exists(options.output) || std::filesystem::exists(partial)) {
+      throw std::runtime_error("output already exists");
     }
-    if (!games || !nodes || !stride || !max_moves || output.empty() ||
-        depth < 1 || depth > MaxRootDepth || opening_min > opening_max ||
-        max_moves > UINT64_MAX / 2 || opening_max > INT_MAX / 2)
-      throw std::runtime_error("Invalid selfplay options");
-    std::vector<std::string> fens;
-    if (!book.empty()) {
-      std::ifstream input(book); std::string line;
-      if (!input) throw std::runtime_error("Cannot read opening book");
-      while (std::getline(input, line)) if (!line.empty()) fens.push_back(line);
-      if (fens.empty()) throw std::runtime_error("Empty opening book");
-    }
-    if (!load_embedded_nnue()) throw std::runtime_error("NNUE load failed");
-    resize_TT(16);
-    search_output_enabled = false;
-    thread_data.emit_bestmove = false;
-    ti.use_opening_book = ti.use_syzygy = ti.use_ponder = false;
-    ti.max_iter_depth = depth; ti.max_nodes_searched = nodes;
-    ti.max_time = ti.opt_time = UINT64_MAX;
-    ti.time_manager.hard_limit = ti.time_manager.soft_limit = UINT64_MAX;
-    const std::string temporary = output + ".partial";
-    if (std::filesystem::exists(output) || std::filesystem::exists(temporary))
-      throw std::runtime_error("Output already exists");
-    std::ofstream stream(temporary, std::ios::binary);
-    std::ofstream provenance(temporary + ".games");
-    if (!stream || !provenance) throw std::runtime_error("Cannot create dataset output");
-    const char magic[16] = "STALLION_SBIN64";
-    const uint64_t version = 3, record_size = sizeof(PackedPosition);
-    stream.write(magic, 16); stream.write(reinterpret_cast<const char *>(&version), 8);
-    stream.write(reinterpret_cast<const char *>(&record_size), 8);
-    uint64_t completed = 0, discarded = 0, positions = 0, searched_nodes = 0, searches = 0;
+    std::ofstream dataset, index;
+    dataset.exceptions(std::ios::failbit | std::ios::badbit);
+    index.exceptions(std::ios::failbit | std::ios::badbit);
+    dataset.open(partial, std::ios::binary);
+    index.open(partial + ".games");
+    const SbinHeader header;
+    dataset.write(reinterpret_cast<const char *>(&header), sizeof(header));
+
+    init_LMR();
+    TT.resize(16);
+    thread_data.emit_output = false;
+    const auto ti = std::make_unique<ThreadInfo>();
+    ti->max_iter_depth = options.depth;
+    ti->max_nodes_searched = options.nodes;
+
     const auto start = std::chrono::steady_clock::now();
-    for (uint64_t game = 0; game < games; ++game) {
-      std::mt19937_64 rng(seed + game * stride);
-      new_game(ti, TT);
-      BoardState p{};
-      const std::string fen = fens.empty() ? "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" : fens[rng() % fens.size()];
-      if (!set_board(p, ti, fen)) throw std::runtime_error("Invalid opening position");
-      const uint64_t opening_plies = fens.empty() ? uint64_t(std::uniform_int_distribution<int>(opening_min, opening_max)(rng)) * 2 : 0;
-      std::unordered_map<uint64_t, unsigned> repetitions;
-      std::unordered_set<uint64_t> seen;
-      std::vector<PackedPosition> records;
-      uint64_t ply = 0;
-      int result = -1;
-      std::string reason;
-      auto play = [&](Action move) { record_and_make_move(p, ti, move); };
-      while (true) {
-        std::array<Action, MaxActions> moves{};
-        const int count = legal_movegen(p, moves.data());
-        if (!count) {
-          if (attacks_square(p, get_king_pos(p, p.color), p.color ^ 1)) {
-            result = p.color == Colors::White ? 0 : 65535; reason = "mate";
-          } else { result = 32768; reason = "stalemate"; }
-          break;
-        }
-        if (material_draw(p) || p.halfmoves >= 100 || ++repetitions[p.zobrist_key] >= 3) {
-          result = 32768; reason = "draw"; break;
-        }
-        if (ply >= max_moves * 2) break;
-        if (ply++ < opening_plies) { play(moves[rng() % count]); continue; }
-        ti.start_time = std::chrono::steady_clock::now();
-        ti.root_moves_limited = false; ti.infinite_search = false;
-        thread_data.stop = false;
-        search_position(p, ti, TT);
-        searched_nodes += ti.nodes.load(); ++searches;
-        Action move = ti.best_moves[0];
-        if (std::find(moves.begin(), moves.begin() + count, move) == moves.begin() + count)
-          throw std::runtime_error("Search returned illegal move");
-        const int score = ti.best_scores[0];
-        if (score != ScoreNone && seen.insert(p.zobrist_key).second) {
-          int cp = std::abs(score) >= MateThreshold ? (score > 0 ? 2000 : -2000) : score;
-          records.push_back(selfplay_pack(p, p.color == Colors::White ? cp : -cp));
-        }
-        if (std::generate_canonical<double, 53>(rng) < random_chance) move = moves[rng() % count];
-        play(move);
+    Totals totals;
+    for (uint64_t number = 0; number < options.games; ++number) {
+      const uint64_t seed = options.seed + number * options.stride;
+      Game game = play_game(options, book, seed, *ti, totals);
+      if (game.result < 0 || game.records.empty()) {
+        ++totals.discarded;
+        continue;
       }
-      if (result < 0 || records.empty()) { ++discarded; continue; }
-      provenance << seed + game * stride << ' ' << positions << ' ' << records.size() << ' ' << result << ' ' << reason << '\n';
-      for (auto &r : records) r.wdl = r.stored_wdl = result;
-      stream.write(reinterpret_cast<const char *>(records.data()), std::streamsize(records.size() * sizeof(PackedPosition)));
-      positions += records.size(); ++completed;
-      if (!stream || !provenance) throw std::runtime_error("Dataset write failed");
+      for (PackedPosition &record : game.records) record.wdl = record.stored_wdl = game.result;
+      dataset.write(reinterpret_cast<const char *>(game.records.data()),
+                    static_cast<std::streamsize>(game.records.size() * sizeof(PackedPosition)));
+      index << seed << ' ' << totals.positions << ' ' << game.records.size() << ' '
+            << game.result << ' ' << game.reason << '\n';
+      totals.positions += game.records.size();
+      ++totals.completed;
     }
-    stream.close(); provenance.close();
-    if (!stream || !provenance) throw std::runtime_error("Dataset flush failed");
-    std::filesystem::rename(temporary, output);
-    std::filesystem::rename(temporary + ".games", output + ".games");
-    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::cout << "{\"cp_units\":\"nnue_raw\",\"completed\":" << completed << ",\"discarded\":" << discarded
-              << ",\"positions\":" << positions << ",\"searches\":" << searches
-              << ",\"searched_nodes\":" << searched_nodes << ",\"seconds\":" << seconds
-              << ",\"positions_per_second\":" << positions / seconds << "}\n";
-    return 0;
-  } catch (const std::exception &e) {
-    std::cerr << "selfplay: " << e.what() << '\n'; return 2;
+    dataset.close();
+    index.close();
+    std::filesystem::rename(partial, options.output);
+    std::filesystem::rename(partial + ".games", options.output + ".games");
+
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::cout << "{\"cp_units\":\"nnue_raw\",\"completed\":" << totals.completed
+              << ",\"discarded\":" << totals.discarded << ",\"positions\":" << totals.positions
+              << ",\"searches\":" << totals.searches
+              << ",\"searched_nodes\":" << totals.searched_nodes << ",\"seconds\":" << seconds
+              << ",\"positions_per_second\":" << totals.positions / seconds << "}\n";
+    return EXIT_SUCCESS;
+  } catch (const std::exception &error) {
+    std::cerr << "selfplay: " << error.what() << '\n';
+    return EXIT_FAILURE;
   }
 }

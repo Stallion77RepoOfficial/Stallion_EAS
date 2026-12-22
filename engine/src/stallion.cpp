@@ -1,14 +1,12 @@
 #include "selfplay.h"
 #include "uci.h"
 
-#include <cstddef>
-#include <cstdint>
+#include <cstdlib>
+#include <exception>
 #include <filesystem>
-#include <memory>
+#include <iostream>
 #include <sstream>
 #include <string>
-#include <string_view>
-#include <system_error>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -17,64 +15,43 @@
 #include <windows.h>
 #endif
 
-namespace {
-
-std::filesystem::path locate_binary_dir(int argc, char *argv[]) {
-  std::error_code ec;
-  std::filesystem::path binary_path;
+static std::filesystem::path executable_directory() {
 #if defined(__APPLE__)
-  uint32_t buf_len = 0;
-  _NSGetExecutablePath(nullptr, &buf_len);
-  std::string raw_path(buf_len, '\0');
-  if (_NSGetExecutablePath(raw_path.data(), &buf_len) == 0) {
-    binary_path = raw_path.c_str();
-  }
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  std::vector<char> path(size);
+  _NSGetExecutablePath(path.data(), &size);
+  const std::filesystem::path executable = path.data();
 #elif defined(_WIN32)
-  std::vector<wchar_t> raw_path(32768);
-  const DWORD copied =
-      GetModuleFileNameW(nullptr, raw_path.data(), static_cast<DWORD>(raw_path.size()));
-  if (copied > 0 && copied < raw_path.size()) {
-    binary_path = std::wstring(raw_path.data(), copied);
-  }
+  std::vector<wchar_t> path(32768);
+  GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+  const std::filesystem::path executable = path.data();
 #else
-  binary_path = std::filesystem::read_symlink("/proc/self/exe", ec);
+  const std::filesystem::path executable = "/proc/self/exe";
 #endif
-  if (binary_path.empty() && argc > 0 && argv != nullptr && argv[0] != nullptr) {
-    binary_path = std::filesystem::absolute(argv[0], ec);
-  }
-  return std::filesystem::weakly_canonical(binary_path, ec).parent_path();
+  return std::filesystem::canonical(executable).parent_path();
 }
 
-int run_non_interactive(const std::vector<std::string_view> &args,
-                        BoardState &pos, ThreadInfo &ti) {
-  if (args[1] == "selfplay") return native_selfplay(args, ti);
-
-  std::string one_shot;
-  for (size_t idx = 1; idx < args.size(); ++idx) {
-    if (idx > 1) one_shot.push_back(' ');
-    one_shot.append(args[idx]);
-  }
-  std::istringstream single_input(std::move(one_shot));
-  uci(ti, pos, single_input, /*interactive=*/false);
-  return 0;
-}
-
-}  // namespace
-
+// Without arguments the engine talks UCI. "selfplay" generates training data, and
+// any other arguments form one UCI command.
 int main(int argc, char *argv[]) {
-  engine_directory = locate_binary_dir(argc, argv);
+  try {
+    engine_directory = executable_directory();
+    if (!load_embedded_nnue()) return EXIT_FAILURE;
 
-  init_LMR();
-  resize_TT(DefaultHashMB);
+    const std::vector<std::string> args(argv + 1, argv + argc);
+    if (args.empty()) {
+      uci(std::cin, true);
+      return EXIT_SUCCESS;
+    }
+    if (args[0] == "selfplay") return selfplay(args);
 
-  BoardState board{};
-  auto main_thread = std::make_unique<ThreadInfo>();
-
-  if (argc > 1 && argv != nullptr) {
-    std::vector<std::string_view> cli_args(argv, argv + argc);
-    return run_non_interactive(cli_args, board, *main_thread);
+    std::string command;
+    for (const std::string &arg : args) command += arg + ' ';
+    std::istringstream input(command);
+    uci(input, false);
+    return EXIT_SUCCESS;
+  } catch (const std::exception &) {
+    return EXIT_FAILURE;
   }
-
-  uci(*main_thread, board);
-  return 0;
 }

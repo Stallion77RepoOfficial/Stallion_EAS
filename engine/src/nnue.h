@@ -11,7 +11,7 @@
 #include <cstring>
 #include <memory>
 
-#if defined(__ARM_NEON) || defined(__aarch64__)
+#if defined(__aarch64__)
 #include <arm_neon.h>
 #define STALLION_SIMD_NEON 1
 #elif defined(__AVX2__)
@@ -22,11 +22,25 @@
 #define STALLION_SIMD_SSE2 1
 #endif
 
-constexpr size_t INPUT_SIZE = NNUE_INPUT_SIZE;
-constexpr size_t LAYER1_SIZE = NNUE_HIDDEN_SIZE;
-static_assert(LAYER1_SIZE > 0 && LAYER1_SIZE % 64 == 0);
-using NNUE_AccumulatorValue = int16_t;
-using NNUE_WideValue = int32_t;
+static_assert(std::endian::native == std::endian::little,
+              "The network file is copied into memory as native little-endian integers");
+
+// Input layout: king bucket, piece code, square.
+constexpr size_t KING_BUCKETS = 32;
+constexpr size_t FEATURES_PER_PIECE = 64;
+constexpr size_t FEATURES_PER_COLOR = 6 * FEATURES_PER_PIECE;
+constexpr size_t FEATURES_PER_KING_BUCKET = 2 * FEATURES_PER_COLOR;
+constexpr size_t INPUT_SIZE = KING_BUCKETS * FEATURES_PER_KING_BUCKET;
+// One active piece feature per occupied board square.
+constexpr int FEATURE_SLOTS = 64;
+constexpr size_t LAYER1_SIZE = 4096;
+constexpr size_t OUTPUT_BUCKETS = 16;
+constexpr size_t DEEP_SLICE = 256;
+constexpr size_t L2_INPUT_SIZE = DEEP_SLICE * 2;
+constexpr size_t L2_SIZE = 16;
+constexpr size_t L3_SIZE = 32;
+static_assert(LAYER1_SIZE % 64 == 0);
+static_assert(DEEP_SLICE % 32 == 0 && DEEP_SLICE <= LAYER1_SIZE);
 
 constexpr int16_t KingBucketTable[64] = {
      0,  1,  2,  3,  3,  2,  1,  0,
@@ -47,15 +61,9 @@ constexpr int16_t SCALE = 400;
 constexpr int16_t QA = 255;
 constexpr int16_t QB = 64;
 constexpr int16_t QAB = QA * QB;
-
-constexpr size_t OUTPUT_BUCKETS = NNUE_OUTPUT_BUCKETS;
-constexpr size_t DEEP_SLICE = NNUE_DEEP_SLICE;
-constexpr size_t L2_INPUT_SIZE = NNUE_L2_INPUT_SIZE;
-constexpr size_t L2_SIZE = NNUE_L2_SIZE;
-constexpr size_t L3_SIZE = NNUE_L3_SIZE;
-static_assert(DEEP_SLICE % 32 == 0 && DEEP_SLICE <= LAYER1_SIZE);
-static_assert(L2_INPUT_SIZE == DEEP_SLICE * 2 && L2_INPUT_SIZE % 32 == 0);
-static_assert(L2_SIZE == 16 && L3_SIZE == 32);
+// screlu_side multiplies activation (up to QA) by weight in int16.
+constexpr int16_t OUTPUT_WEIGHT_MAX = 128;
+static_assert(QA * OUTPUT_WEIGHT_MAX <= INT16_MAX);
 
 struct alignas(64) NNUE_Params {
   std::array<int16_t, INPUT_SIZE * LAYER1_SIZE> feature_v;
@@ -70,10 +78,8 @@ struct alignas(64) NNUE_Params {
   alignas(64) std::array<std::array<int16_t, L3_SIZE>, OUTPUT_BUCKETS> l4_w{};
 };
 
-inline std::unique_ptr<NNUE_Params> g_nnue_data = nullptr;
+inline std::unique_ptr<const NNUE_Params> g_nnue;
 
-inline const NNUE_Params *g_nnue = nullptr;
-inline bool g_nnue_output_products_fit_i16 = false;
 extern "C" {
 extern const unsigned char stallion_nnue[];
 extern const unsigned char stallion_nnue_end[];
@@ -117,63 +123,20 @@ inline std::unique_ptr<NNUE_Params> read_nnue_embedded() {
 
   auto net = std::make_unique<NNUE_Params>();
   net->has_deep_head = is_v2;
-  if constexpr (std::endian::native == std::endian::little) {
-    auto copy_section = [&](void *dst, size_t bytes) noexcept {
-      std::memcpy(dst, data + offset, bytes);
-      offset += bytes;
-    };
-    copy_section(net->feature_v.data(), sizeof(net->feature_v));
-    copy_section(net->feature_bias.data(), sizeof(net->feature_bias));
-    copy_section(net->output_v.data(), sizeof(net->output_v));
-    copy_section(net->output_bias.data(), sizeof(net->output_bias));
-    if (is_v2) {
-      copy_section(net->l2_w.data(), sizeof(net->l2_w));
-      copy_section(net->l2_b.data(), sizeof(net->l2_b));
-      copy_section(net->l3_w.data(), sizeof(net->l3_w));
-      copy_section(net->l3_b.data(), sizeof(net->l3_b));
-      copy_section(net->l4_w.data(), sizeof(net->l4_w));
-    }
-  } else {
-    auto read_i16 = [&]() {
-      uint16_t u = uint16_t(data[offset]) | (uint16_t(data[offset + 1]) << 8);
-      offset += 2;
-      int16_t v;
-      std::memcpy(&v, &u, sizeof(v));
-      return v;
-    };
-    auto read_i32 = [&]() {
-      uint32_t u = uint32_t(data[offset]) | (uint32_t(data[offset + 1]) << 8) |
-                   (uint32_t(data[offset + 2]) << 16) | (uint32_t(data[offset + 3]) << 24);
-      offset += 4;
-      int32_t v;
-      std::memcpy(&v, &u, sizeof(v));
-      return v;
-    };
-    auto read_i8 = [&]() {
-      int8_t v;
-      std::memcpy(&v, data + offset, 1);
-      offset += 1;
-      return v;
-    };
-    for (auto &v : net->feature_v) v = read_i16();
-    for (auto &v : net->feature_bias) v = read_i16();
-    for (auto &weights : net->output_v) for (auto &v : weights) v = read_i16();
-    for (auto &v : net->output_bias) v = read_i16();
-    if (is_v2) {
-      for (auto &bkt : net->l2_w)
-        for (auto &chk : bkt)
-          for (auto &row : chk)
-            for (auto &v : row) v = read_i8();
-      for (auto &bkt : net->l2_b)
-        for (auto &v : bkt) v = read_i32();
-      for (auto &bkt : net->l3_w)
-        for (auto &row : bkt)
-          for (auto &v : row) v = read_i8();
-      for (auto &bkt : net->l3_b)
-        for (auto &v : bkt) v = read_i32();
-      for (auto &bkt : net->l4_w)
-        for (auto &v : bkt) v = read_i16();
-    }
+  auto copy_section = [&](auto &section) noexcept {
+    std::memcpy(section.data(), data + offset, sizeof(section));
+    offset += sizeof(section);
+  };
+  copy_section(net->feature_v);
+  copy_section(net->feature_bias);
+  copy_section(net->output_v);
+  copy_section(net->output_bias);
+  if (is_v2) {
+    copy_section(net->l2_w);
+    copy_section(net->l2_b);
+    copy_section(net->l3_w);
+    copy_section(net->l3_b);
+    copy_section(net->l4_w);
   }
   return net;
 }
@@ -181,7 +144,7 @@ inline std::unique_ptr<NNUE_Params> read_nnue_embedded() {
 // Prove representation safety for these coefficients, including all 64 squares
 // and add-before-subtract incremental updates. No coefficient is clipped.
 inline bool nnue_arithmetic_fits(const NNUE_Params &net) noexcept {
-  for (size_t bucket = 0; bucket < NNUE_KING_BUCKETS; ++bucket) {
+  for (size_t bucket = 0; bucket < KING_BUCKETS; ++bucket) {
     for (size_t neuron = 0; neuron < LAYER1_SIZE; ++neuron) {
       int32_t low = 0, high = 0;
       for (size_t square = 0; square < 64; ++square) {
@@ -223,6 +186,7 @@ inline bool nnue_arithmetic_fits(const NNUE_Params &net) noexcept {
   for (size_t bucket = 0; bucket < OUTPUT_BUCKETS; ++bucket) {
     int64_t low = 0, high = 0;
     for (const int16_t weight : net.output_v[bucket]) {
+      if (weight < -OUTPUT_WEIGHT_MAX || weight > OUTPUT_WEIGHT_MAX) return false;
       low += std::min<int64_t>(weight, 0) * 65025;
       high += std::max<int64_t>(weight, 0) * 65025;
     }
@@ -245,61 +209,38 @@ inline bool nnue_arithmetic_fits(const NNUE_Params &net) noexcept {
 inline bool load_embedded_nnue() {
   auto net = read_nnue_embedded();
   if (!net || !nnue_arithmetic_fits(*net)) return false;
-  g_nnue_output_products_fit_i16 = std::all_of(
-      net->output_v.begin(), net->output_v.end(), [](const auto &weights) {
-        return std::all_of(weights.begin(), weights.end(),
-                           [](int16_t w) { return w >= -128 && w <= 128; });
-      });
-  g_nnue_data = std::move(net);
-  g_nnue = g_nnue_data.get();
+  g_nnue = std::move(net);
   return true;
 }
 
 constexpr inline std::pair<size_t, size_t> feature_indices(int16_t piece, int16_t sq, size_t w_bucket, size_t b_bucket) noexcept {
   assert(piece >= Pieces::WPawn && piece <= Pieces::BKing && sq >= 0 && sq < 64 &&
-         w_bucket < NNUE_KING_BUCKETS && b_bucket < NNUE_KING_BUCKETS);
-  constexpr size_t color_stride = NNUE_FEATURES_PER_COLOR;
-  constexpr size_t piece_stride = NNUE_FEATURES_PER_PIECE;
+         w_bucket < KING_BUCKETS && b_bucket < KING_BUCKETS);
+  constexpr size_t color_stride = FEATURES_PER_COLOR;
+  constexpr size_t piece_stride = FEATURES_PER_PIECE;
 
   const size_t base = static_cast<size_t>((piece >> 1) - 1);
   const size_t color = static_cast<size_t>(piece & 1);
 
-  const size_t whiteIdx = w_bucket * NNUE_FEATURES_PER_KING_BUCKET + color * color_stride + base * piece_stride + static_cast<size_t>(sq);
-  const size_t blackIdx = b_bucket * NNUE_FEATURES_PER_KING_BUCKET + (color ^ 1) * color_stride + base * piece_stride + static_cast<size_t>(sq ^ 56);
+  const size_t whiteIdx = w_bucket * FEATURES_PER_KING_BUCKET + color * color_stride + base * piece_stride + static_cast<size_t>(sq);
+  const size_t blackIdx = b_bucket * FEATURES_PER_KING_BUCKET + (color ^ 1) * color_stride + base * piece_stride + static_cast<size_t>(sq ^ 56);
 
   return {whiteIdx, blackIdx};
 }
 
-struct alignas(64) Accumulator {
-  alignas(64) std::array<NNUE_AccumulatorValue, LAYER1_SIZE> white;
-  alignas(64) std::array<NNUE_AccumulatorValue, LAYER1_SIZE> black;
+constexpr inline size_t output_bucket(int piece_count) noexcept {
+  return std::min<size_t>((piece_count - 1) / 2, OUTPUT_BUCKETS - 1);
+}
 
-  Accumulator() = default;
-  Accumulator(const Accumulator &other) noexcept {
-    std::memcpy(white.data(), other.white.data(), sizeof(white));
-    std::memcpy(black.data(), other.black.data(), sizeof(black));
-  }
-  Accumulator &operator=(const Accumulator &other) noexcept {
-    if (this != &other) {
-      std::memcpy(white.data(), other.white.data(), sizeof(white));
-      std::memcpy(black.data(), other.black.data(), sizeof(black));
-    }
-    return *this;
-  }
+struct alignas(64) Accumulator {
+  alignas(64) std::array<int16_t, LAYER1_SIZE> white;
+  alignas(64) std::array<int16_t, LAYER1_SIZE> black;
 };
 
 constexpr inline int32_t screlu(int16_t x) noexcept {
   const int32_t clipped = std::clamp<int32_t>(x, SCRELU_MIN, SCRELU_MAX);
   return clipped * clipped;
 }
-
-#ifndef STALLION_NNUE_FUSED_TILE
-#if defined(STALLION_SIMD_NEON)
-#define STALLION_NNUE_FUSED_TILE 32
-#else
-#define STALLION_NNUE_FUSED_TILE 64
-#endif
-#endif
 
 namespace detail_nnue {
 
@@ -352,8 +293,7 @@ inline int32_t eval_deep_head(const int16_t *us, const int16_t *them,
   alignas(64) uint16_t nnz_idx[NChunks + 8];
   size_t nnz_cnt = 0;
 
-#if !defined(STALLION_NNUE_SCALAR_DEEP) && defined(STALLION_SIMD_NEON) && defined(__aarch64__)
-  static_assert(std::endian::native == std::endian::little);
+#if defined(STALLION_SIMD_NEON)
   const int16x8_t zero16 = vdupq_n_s16(SCRELU_MIN);
   const int16x8_t max255 = vdupq_n_s16(SCRELU_MAX);
   alignas(16) static constexpr uint32_t kBits0[4] = {1, 2, 4, 8};
@@ -494,8 +434,7 @@ inline int32_t eval_deep_head(const int16_t *us, const int16_t *them,
   }
   return vaddvq_s32(vaddq_s32(l4_acc0, l4_acc1));
 
-#elif !defined(STALLION_NNUE_SCALAR_DEEP) && defined(STALLION_SIMD_AVX2)
-  static_assert(std::endian::native == std::endian::little);
+#elif defined(STALLION_SIMD_AVX2)
   const __m256i zero256 = _mm256_setzero_si256();
   const __m256i max255 = _mm256_set1_epi16(SCRELU_MAX);
   auto compress_and_nnz = [&](const int16_t *src, uint8_t *dst, size_t chunk_base) noexcept {
@@ -622,9 +561,9 @@ inline int32_t eval_deep_head(const int16_t *us, const int16_t *them,
 #endif
 }
 
-// Un-scaled SCReLU dot product for one perspective; callers must ensure all
-// products x * w fit int16 and the total sum fits int32.
-inline int32_t screlu_side_i16(const int16_t *values,
+// Un-scaled SCReLU dot product for one perspective. nnue_arithmetic_fits()
+// proves that every product x * w fits int16 and the total sum fits int32.
+inline int32_t screlu_side(const int16_t *values,
                                const int16_t *weights) noexcept {
 #if defined(STALLION_SIMD_NEON)
   const int16x8_t zero = vdupq_n_s16(SCRELU_MIN);
@@ -637,11 +576,7 @@ inline int32_t screlu_side_i16(const int16_t *values,
     const int16x8_t x = vminq_s16(vmaxq_s16(vld1q_s16(values + idx), zero), maximum);
     const int16x8_t p = vmulq_s16(x, vld1q_s16(weights + idx));
     lo = vmlal_s16(lo, vget_low_s16(x), vget_low_s16(p));
-#if defined(__aarch64__)
     hi = vmlal_high_s16(hi, x, p);
-#else
-    hi = vmlal_s16(hi, vget_high_s16(x), vget_high_s16(p));
-#endif
   };
   for (size_t i = 0; i < LAYER1_SIZE; i += 32) {
     step(i + 0, a0, a1);
@@ -699,69 +634,10 @@ inline int32_t screlu_side_i16(const int16_t *values,
 #endif
 }
 
-inline int32_t screlu_flatten(const std::array<int16_t, LAYER1_SIZE> &us,
-                              const std::array<int16_t, LAYER1_SIZE> &them,
-                              const std::array<int16_t, LAYER1_SIZE * 2> &weights) noexcept {
-  if (g_nnue_output_products_fit_i16) {
-    return (screlu_side_i16(us.data(), weights.data()) +
-            screlu_side_i16(them.data(), weights.data() + LAYER1_SIZE)) / QA;
-  }
-#if defined(STALLION_SIMD_NEON)
-  int32x4_t us_low = vdupq_n_s32(0), us_high = vdupq_n_s32(0);
-  int32x4_t them_low = vdupq_n_s32(0), them_high = vdupq_n_s32(0);
-  const int16x8_t zero = vdupq_n_s16(0), maximum = vdupq_n_s16(255);
-  for (size_t i = 0; i < LAYER1_SIZE; i += 8) {
-    const auto add = [&](const int16_t *values, const int16_t *coefficients,
-                         int32x4_t &low, int32x4_t &high) {
-      const int16x8_t x = vminq_s16(vmaxq_s16(vld1q_s16(values), zero), maximum);
-      const int16x8_t w = vld1q_s16(coefficients);
-      low = vaddq_s32(low, vmulq_s32(vmull_s16(vget_low_s16(x), vget_low_s16(x)), vmovl_s16(vget_low_s16(w))));
-      high = vaddq_s32(high, vmulq_s32(vmull_s16(vget_high_s16(x), vget_high_s16(x)), vmovl_s16(vget_high_s16(w))));
-    };
-    add(us.data() + i, weights.data() + i, us_low, us_high);
-    add(them.data() + i, weights.data() + LAYER1_SIZE + i, them_low, them_high);
-  }
-  // The loader bounds every positive/negative sum, including these subsets.
-  const int32x4_t sum = vaddq_s32(vaddq_s32(us_low, us_high), vaddq_s32(them_low, them_high));
-  return vaddvq_s32(sum) / QA;
-#elif defined(STALLION_SIMD_AVX2)
-  const __m256i zero = _mm256_setzero_si256();
-  const __m256i maximum = _mm256_set1_epi16(SCRELU_MAX);
-  __m256i us_lo = _mm256_setzero_si256(), us_hi = _mm256_setzero_si256();
-  __m256i them_lo = _mm256_setzero_si256(), them_hi = _mm256_setzero_si256();
-  const auto add_wide = [&](const int16_t *values, const int16_t *coefficients,
-                            __m256i &acc_lo, __m256i &acc_hi) noexcept {
-    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(values));
-    const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(coefficients));
-    const __m256i x = _mm256_min_epi16(_mm256_max_epi16(raw, zero), maximum);
-    const __m256i x_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(x));
-    const __m256i x_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(x, 1));
-    const __m256i w_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(w));
-    const __m256i w_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(w, 1));
-    acc_lo = _mm256_add_epi32(acc_lo, _mm256_mullo_epi32(_mm256_mullo_epi32(x_lo, x_lo), w_lo));
-    acc_hi = _mm256_add_epi32(acc_hi, _mm256_mullo_epi32(_mm256_mullo_epi32(x_hi, x_hi), w_hi));
-  };
-  for (size_t i = 0; i < LAYER1_SIZE; i += 16) {
-    add_wide(us.data() + i, weights.data() + i, us_lo, us_hi);
-    add_wide(them.data() + i, weights.data() + LAYER1_SIZE + i, them_lo, them_hi);
-  }
-  const __m256i total = _mm256_add_epi32(_mm256_add_epi32(us_lo, us_hi),
-                                         _mm256_add_epi32(them_lo, them_hi));
-  return detail_nnue::hsum256_epi32(total) / QA;
-#else
-  int32_t sum = 0;
-  for (size_t i = 0; i < LAYER1_SIZE; ++i) {
-    sum += screlu(us[i]) * weights[i];
-    sum += screlu(them[i]) * weights[LAYER1_SIZE + i];
-  }
-  return sum / QA;
-#endif
-}
-
 // Pieces of one position, one bitboard per piece code (2..13).
 using PieceSet = std::array<uint64_t, 14>;
 
-inline PieceSet piece_set(const BoardState &position) noexcept {
+inline PieceSet piece_set(const Position &position) noexcept {
   PieceSet pieces{};
   for (int16_t piece = Pieces::WPawn; piece <= Pieces::BKing; ++piece)
     pieces[piece] = position.colors_bb[piece & 1] & position.pieces_bb[piece >> 1];
@@ -770,8 +646,8 @@ inline PieceSet piece_set(const BoardState &position) noexcept {
 
 // Feature rows to add to and subtract from one accumulator perspective.
 struct RowDelta {
-  const int16_t *add[NNUE_FEATURE_SLOTS];
-  const int16_t *sub[NNUE_FEATURE_SLOTS];
+  const int16_t *add[FEATURE_SLOTS];
+  const int16_t *sub[FEATURE_SLOTS];
   int16_t n_add = 0, n_sub = 0;
 };
 
@@ -866,11 +742,7 @@ inline int32_t apply_rows_screlu_impl(int16_t *out, int16_t *aux_out,
       const int16x8_t p = vmulq_s16(x, vld1q_s16(weights + base + 8 * i));
       const size_t lo_i = (2 * i) & 7U;
       acc[lo_i] = vmlal_s16(acc[lo_i], vget_low_s16(x), vget_low_s16(p));
-#if defined(__aarch64__)
       acc[lo_i + 1] = vmlal_high_s16(acc[lo_i + 1], x, p);
-#else
-      acc[lo_i + 1] = vmlal_s16(acc[lo_i + 1], vget_high_s16(x), vget_high_s16(p));
-#endif
     }
   }
   const int32x4_t s0 = vaddq_s32(vaddq_s32(acc[0], acc[1]), vaddq_s32(acc[2], acc[3]));
@@ -910,35 +782,24 @@ inline int32_t apply_rows_screlu_impl(int16_t *out, int16_t *aux_out,
   (void)n_sub;
   apply_rows_impl<64, NAdd, NSub>(out, in, delta);
   if constexpr (Dual) std::copy_n(out, LAYER1_SIZE, aux_out);
-  return screlu_side_i16(Dual ? aux_out : out, weights);
+  return screlu_side(Dual ? aux_out : out, weights);
 #endif
 }
 
 }  // namespace detail_nnue
 
-// Every partial update is covered by nnue_arithmetic_fits(), including aliasing.
-inline void apply_rows(int16_t *out, const int16_t *in, const RowDelta &delta) noexcept {
-#if defined(STALLION_SIMD_AVX2) || defined(__aarch64__)
-  constexpr size_t Tile = (LAYER1_SIZE % 128 == 0) ? 128 : 64;
+// Adds and subtracts rows and returns the SCReLU sum of the result in one pass;
+// Dual also stores the result in aux_out. Every partial update is covered by
+// nnue_arithmetic_fits(), including out == in.
+template <bool Dual>
+inline int32_t apply_rows_screlu(int16_t *out, int16_t *aux_out,
+                                 const int16_t *in, const RowDelta &delta,
+                                 const int16_t *weights) noexcept {
+#if defined(STALLION_SIMD_NEON)
+  constexpr size_t Tile = 32;
 #else
   constexpr size_t Tile = 64;
 #endif
-  if (delta.n_add == 1 && delta.n_sub == 1) {
-    detail_nnue::apply_rows_impl<Tile, 1, 1>(out, in, delta);
-  } else if (delta.n_add == 1 && delta.n_sub == 2) {
-    detail_nnue::apply_rows_impl<Tile, 1, 2>(out, in, delta);
-  } else if (delta.n_add == 2 && delta.n_sub == 2) {
-    detail_nnue::apply_rows_impl<Tile, 2, 2>(out, in, delta);
-  } else {
-    detail_nnue::apply_rows_impl<Tile, -1, -1>(out, in, delta);
-  }
-}
-
-template <bool Dual>
-inline int32_t apply_rows_screlu_dispatch(int16_t *out, int16_t *aux_out,
-                                          const int16_t *in, const RowDelta &delta,
-                                          const int16_t *weights) noexcept {
-  constexpr size_t Tile = STALLION_NNUE_FUSED_TILE;
   if (delta.n_add == 1 && delta.n_sub == 1) {
     return detail_nnue::apply_rows_screlu_impl<Tile, 1, 1, Dual>(out, aux_out, in, delta, weights);
   }
@@ -949,18 +810,6 @@ inline int32_t apply_rows_screlu_dispatch(int16_t *out, int16_t *aux_out,
     return detail_nnue::apply_rows_screlu_impl<Tile, 2, 2, Dual>(out, aux_out, in, delta, weights);
   }
   return detail_nnue::apply_rows_screlu_impl<Tile, -1, -1, Dual>(out, aux_out, in, delta, weights);
-}
-
-inline int32_t apply_rows_and_screlu_i16(int16_t *out, const int16_t *in,
-                                         const RowDelta &delta,
-                                         const int16_t *weights) noexcept {
-  return apply_rows_screlu_dispatch<false>(out, nullptr, in, delta, weights);
-}
-
-inline int32_t apply_rows_dual_and_screlu_i16(int16_t *cache_io, int16_t *acc_out,
-                                              const RowDelta &delta,
-                                              const int16_t *weights) noexcept {
-  return apply_rows_screlu_dispatch<true>(cache_io, acc_out, cache_io, delta, weights);
 }
 
 // Accumulators are built lazily: a move only records the new pieces, and
@@ -977,38 +826,20 @@ public:
   };
 
   // Refresh cache ("Finny table"): per perspective and king bucket, the last
-  // accumulator built for that bucket with the pieces it
-  // holds. Each entry is always self-consistent, so it is neither copied nor
-  // reset.
+  // accumulator built for that bucket with the pieces it holds. Each entry is
+  // always self-consistent, so it is never reset.
   struct RefreshEntry {
-    alignas(64) std::array<NNUE_AccumulatorValue, LAYER1_SIZE> acc;
+    alignas(64) std::array<int16_t, LAYER1_SIZE> acc;
     PieceSet pieces{};
   };
 
-  alignas(64) Accumulator m_accumulator_stack[MaxSearchDepth];
-  Level m_levels[MaxSearchDepth];
+  alignas(64) Accumulator m_accumulator_stack[MaxSearchPly];
+  Level m_levels[MaxSearchPly];
   int16_t m_idx = 0;
-  bool m_initialized = false;
   std::unique_ptr<RefreshEntry[]> m_refresh;
 
-  NNUE_State() = default;
-  NNUE_State(const NNUE_State &other) noexcept { *this = other; }
-  NNUE_State &operator=(const NNUE_State &other) noexcept {
-    if (this != &other) {
-      m_idx = other.m_idx;
-      m_initialized = other.m_initialized;
-      std::copy_n(other.m_levels, m_idx + 1, m_levels);
-      for (int16_t level = 0; level <= m_idx; ++level)
-        if (m_levels[level].accumulator == level)
-          m_accumulator_stack[level] = other.m_accumulator_stack[level];
-    }
-    return *this;
-  }
-
-  inline void reset_nnue(const BoardState &position) noexcept {
-    if (!g_nnue) std::exit(EXIT_FAILURE);
+  inline void reset_nnue(const Position &position) noexcept {
     m_idx = 0;
-    m_initialized = true;
     Level &level = m_levels[0];
     level.pieces = piece_set(position);
     compute_metadata(level);
@@ -1018,93 +849,98 @@ public:
   }
 
   inline void push() noexcept {
-    if (!g_nnue || !m_initialized || m_idx >= MaxSearchDepth - 1) std::exit(EXIT_FAILURE);
+    assert(m_idx + 1 < MaxSearchPly);
     ++m_idx;
     m_levels[m_idx].accumulator = -1;
   }
 
   inline void pop() noexcept {
-    if (!g_nnue || !m_initialized || m_idx <= 0) std::exit(EXIT_FAILURE);
+    assert(m_idx > 0);
     --m_idx;
   }
 
-  inline int32_t evaluate(const BoardState &position) noexcept {
-    if (!g_nnue || !m_initialized) std::exit(EXIT_FAILURE);
-    const int16_t piece_count = pop_count(position.colors_bb[0] | position.colors_bb[1]);
-    if (piece_count < 2) std::exit(EXIT_FAILURE);
+  inline int32_t evaluate(const Position &position) noexcept {
+    const size_t b = output_bucket(pop_count(position.colors_bb[0] | position.colors_bb[1]));
     const bool white = position.color == Colors::White;
-    const size_t b = static_cast<size_t>(std::clamp<int16_t>(
-        (piece_count - 1) / 2, 0, static_cast<int16_t>(OUTPUT_BUCKETS) - 1));
-    Level &now = m_levels[m_idx];
-    NNUE_WideValue output = 0;
+    const int16_t *const out_v = g_nnue->output_v[b].data();
+    const int16_t *const w_weights = white ? out_v : out_v + LAYER1_SIZE;
+    const int16_t *const b_weights = white ? out_v + LAYER1_SIZE : out_v;
 
-    if (now.accumulator < 0 && g_nnue_output_products_fit_i16) {
-      now.pieces = piece_set(position);
-      int16_t ancestor = m_idx - 1;
-      while (m_levels[ancestor].accumulator < 0) --ancestor;
-      const Level &from = m_levels[ancestor];
-      if (now.pieces == from.pieces) {
-        now.w_bucket = from.w_bucket;
-        now.b_bucket = from.b_bucket;
-        now.accumulator = from.accumulator;
-        const auto &acc = m_accumulator_stack[now.accumulator];
-        output = screlu_flatten(white ? acc.white : acc.black,
-                                white ? acc.black : acc.white,
-                                g_nnue->output_v[b]);
-      } else {
-        compute_metadata(now);
-        const int16_t *const out_v = g_nnue->output_v[b].data();
-        const int16_t *const w_weights = white ? out_v : (out_v + LAYER1_SIZE);
-        const int16_t *const b_weights = white ? (out_v + LAYER1_SIZE) : out_v;
-        const auto &from_acc = m_accumulator_stack[from.accumulator];
-        auto &acc = m_accumulator_stack[m_idx];
-        if (now.w_bucket == from.w_bucket && now.b_bucket == from.b_bucket) {
-          RowDelta w_delta, b_delta;
-          piece_rows_both(from.pieces, now.pieces, static_cast<size_t>(now.w_bucket),
-                          static_cast<size_t>(now.b_bucket), w_delta, b_delta);
-          const int32_t w_sum = apply_rows_and_screlu_i16(
-              acc.white.data(), from_acc.white.data(), w_delta, w_weights);
-          const int32_t b_sum = apply_rows_and_screlu_i16(
-              acc.black.data(), from_acc.black.data(), b_delta, b_weights);
-          output = (w_sum + b_sum) / QA;
-        } else {
-          int32_t sum = 0;
-          for (const bool black : {false, true}) {
-            const int16_t bucket = black ? now.b_bucket : now.w_bucket;
-            const int16_t *const weights = black ? b_weights : w_weights;
-            if (bucket != (black ? from.b_bucket : from.w_bucket)) {
-              sum += refresh_side_and_screlu(black, weights);
-              continue;
-            }
-            RowDelta delta;
-            piece_rows(from.pieces, now.pieces, static_cast<size_t>(bucket), black, delta);
-            int16_t *const dst = (black ? acc.black : acc.white).data();
-            const int16_t *const src = (black ? from_acc.black : from_acc.white).data();
-            sum += apply_rows_and_screlu_i16(dst, src, delta, weights);
-          }
-          output = sum / QA;
-        }
-        now.accumulator = m_idx;
-      }
+    Level &now = m_levels[m_idx];
+    int32_t sum;
+    if (now.accumulator >= 0 || share_ancestor(position)) {
+      const Accumulator &acc = m_accumulator_stack[now.accumulator];
+      sum = screlu_side(acc.white.data(), w_weights) +
+            screlu_side(acc.black.data(), b_weights);
     } else {
-      update(position);
-      const auto &acc = m_accumulator_stack[m_levels[m_idx].accumulator];
-      output = screlu_flatten(white ? acc.white : acc.black,
-                              white ? acc.black : acc.white,
-                              g_nnue->output_v[b]);
+      sum = update_and_screlu(w_weights, b_weights);
     }
 
+    int32_t output = sum / QA + g_nnue->output_bias[b];
     if (g_nnue->has_deep_head) {
-      const auto &acc = m_accumulator_stack[m_levels[m_idx].accumulator];
+      const Accumulator &acc = m_accumulator_stack[now.accumulator];
       output += eval_deep_head(white ? acc.white.data() : acc.black.data(),
                                white ? acc.black.data() : acc.white.data(), b);
     }
-
-    return static_cast<int32_t>(std::clamp<NNUE_WideValue>(
-        (output + g_nnue->output_bias[b]) * SCALE / QAB, -MaxEval, MaxEval));
+    return std::clamp(output * SCALE / QAB, -MaxEval, MaxEval);
   }
 
 private:
+  // Nearest computed level below the current one; reset_nnue() computes level 0.
+  inline const Level &computed_ancestor() const noexcept {
+    int16_t ancestor = m_idx - 1;
+    while (m_levels[ancestor].accumulator < 0) --ancestor;
+    return m_levels[ancestor];
+  }
+
+  // Records the pieces of a new level. A null move leaves them unchanged and
+  // reuses the ancestor's accumulator.
+  inline bool share_ancestor(const Position &position) noexcept {
+    Level &now = m_levels[m_idx];
+    now.pieces = piece_set(position);
+    const Level &from = computed_ancestor();
+    if (now.pieces != from.pieces) return false;
+    now = from;
+    return true;
+  }
+
+  // Builds the current level's accumulator and returns its SCReLU sum.
+  inline int32_t update_and_screlu(const int16_t *w_weights,
+                                   const int16_t *b_weights) noexcept {
+    Level &now = m_levels[m_idx];
+    const Level &from = computed_ancestor();
+    compute_metadata(now);
+    const Accumulator &from_acc = m_accumulator_stack[from.accumulator];
+    Accumulator &acc = m_accumulator_stack[m_idx];
+    now.accumulator = m_idx;
+
+    if (now.w_bucket == from.w_bucket && now.b_bucket == from.b_bucket) {
+      RowDelta w_delta, b_delta;
+      piece_rows_both(from.pieces, now.pieces, static_cast<size_t>(now.w_bucket),
+                      static_cast<size_t>(now.b_bucket), w_delta, b_delta);
+      return apply_rows_screlu<false>(acc.white.data(), nullptr, from_acc.white.data(),
+                                      w_delta, w_weights) +
+             apply_rows_screlu<false>(acc.black.data(), nullptr, from_acc.black.data(),
+                                      b_delta, b_weights);
+    }
+
+    int32_t sum = 0;
+    for (const bool black : {false, true}) {
+      const int16_t bucket = black ? now.b_bucket : now.w_bucket;
+      const int16_t *const weights = black ? b_weights : w_weights;
+      if (bucket != (black ? from.b_bucket : from.w_bucket)) {
+        sum += refresh_side_and_screlu(black, weights);
+        continue;
+      }
+      RowDelta delta;
+      piece_rows(from.pieces, now.pieces, static_cast<size_t>(bucket), black, delta);
+      sum += apply_rows_screlu<false>((black ? acc.black : acc.white).data(), nullptr,
+                                      (black ? from_acc.black : from_acc.white).data(),
+                                      delta, weights);
+    }
+    return sum;
+  }
+
   static inline void compute_metadata(Level &level) noexcept {
     const int16_t wking = get_lsb(level.pieces[Pieces::WKing]);
     const int16_t bking = get_lsb(level.pieces[Pieces::BKing]);
@@ -1153,11 +989,11 @@ private:
 
   inline RefreshEntry &get_refresh_entry(bool black, size_t bucket) noexcept {
     if (!m_refresh) {
-      m_refresh = std::make_unique<RefreshEntry[]>(2 * NNUE_KING_BUCKETS);
-      for (size_t i = 0; i < 2 * NNUE_KING_BUCKETS; ++i)
+      m_refresh = std::make_unique<RefreshEntry[]>(2 * KING_BUCKETS);
+      for (size_t i = 0; i < 2 * KING_BUCKETS; ++i)
         std::copy_n(g_nnue->feature_bias.data(), LAYER1_SIZE, m_refresh[i].acc.begin());
     }
-    return m_refresh[(black ? NNUE_KING_BUCKETS : 0) + bucket];
+    return m_refresh[(black ? KING_BUCKETS : 0) + bucket];
   }
 
   // Builds one perspective of the current level through the refresh cache.
@@ -1167,7 +1003,7 @@ private:
     auto &entry = get_refresh_entry(black, bucket);
     RowDelta delta;
     piece_rows(entry.pieces, level.pieces, bucket, black, delta);
-    apply_rows(entry.acc.data(), entry.acc.data(), delta);
+    detail_nnue::apply_rows_impl<64, -1, -1>(entry.acc.data(), entry.acc.data(), delta);
     entry.pieces = level.pieces;
     auto &acc = m_accumulator_stack[m_idx];
     std::copy_n(entry.acc.begin(), LAYER1_SIZE, (black ? acc.black : acc.white).begin());
@@ -1180,51 +1016,10 @@ private:
     RowDelta delta;
     piece_rows(entry.pieces, level.pieces, bucket, black, delta);
     auto &acc = m_accumulator_stack[m_idx];
-    const int32_t sum = apply_rows_dual_and_screlu_i16(
-        entry.acc.data(), (black ? acc.black : acc.white).data(), delta, weights);
+    const int32_t sum = apply_rows_screlu<true>(
+        entry.acc.data(), (black ? acc.black : acc.white).data(), entry.acc.data(), delta,
+        weights);
     entry.pieces = level.pieces;
     return sum;
-  }
-
-  inline void update(const BoardState &position) noexcept {
-    Level &now = m_levels[m_idx];
-    if (now.accumulator >= 0) return;
-    now.pieces = piece_set(position);
-    int16_t ancestor = m_idx - 1;
-    while (m_levels[ancestor].accumulator < 0) --ancestor;
-    const Level &from = m_levels[ancestor];
-    const auto &from_acc = m_accumulator_stack[from.accumulator];
-    auto &acc = m_accumulator_stack[m_idx];
-    if (now.pieces == from.pieces) {
-      now.w_bucket = from.w_bucket;
-      now.b_bucket = from.b_bucket;
-      now.accumulator = from.accumulator;
-      return;
-    }
-    compute_metadata(now);
-    if (now.w_bucket == from.w_bucket && now.b_bucket == from.b_bucket) {
-      RowDelta w_delta, b_delta;
-      piece_rows_both(from.pieces, now.pieces, static_cast<size_t>(now.w_bucket),
-                      static_cast<size_t>(now.b_bucket), w_delta, b_delta);
-      apply_rows(acc.white.data(), from_acc.white.data(), w_delta);
-      apply_rows(acc.black.data(), from_acc.black.data(), b_delta);
-      now.accumulator = m_idx;
-      return;
-    }
-    for (const bool black : {false, true}) {
-      const int16_t bucket = black ? now.b_bucket : now.w_bucket;
-      if (bucket != (black ? from.b_bucket : from.w_bucket)) {
-        refresh_side(black);
-        continue;
-      }
-      RowDelta delta;
-      piece_rows(from.pieces, now.pieces, static_cast<size_t>(bucket), black, delta);
-      if (black) {
-        apply_rows(acc.black.data(), from_acc.black.data(), delta);
-      } else {
-        apply_rows(acc.white.data(), from_acc.white.data(), delta);
-      }
-    }
-    now.accumulator = m_idx;
   }
 };

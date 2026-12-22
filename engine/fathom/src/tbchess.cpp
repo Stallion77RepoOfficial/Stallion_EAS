@@ -1,43 +1,11 @@
-
-
 #include "tbprobe.h"
-#include <stdint.h>
-#include <stdbool.h>
 #include <assert.h>
-#include <cstddef>
+#include <stddef.h>
+#include <stdint.h>
 
-#ifndef popcount
 #define popcount(x) __builtin_popcountll(x)
-#endif
-#ifndef lsb
 #define lsb(x) __builtin_ctzll(x)
-#endif
-#ifndef poplsb
 #define poplsb(x) ((x) & ((x) - 1))
-#endif
-
-#define TB_PAWN 1
-#define TB_KNIGHT 2
-#define TB_BISHOP 3
-#define TB_ROOK 4
-#define TB_QUEEN 5
-#define TB_KING 6
-
-#define TB_WPAWN TB_PAWN
-#define TB_BPAWN (TB_PAWN | 8)
-
-#define WHITE_KING              (TB_WPAWN + 5)
-#define WHITE_QUEEN             (TB_WPAWN + 4)
-#define WHITE_ROOK              (TB_WPAWN + 3)
-#define WHITE_BISHOP            (TB_WPAWN + 2)
-#define WHITE_KNIGHT            (TB_WPAWN + 1)
-#define WHITE_PAWN              TB_WPAWN
-#define BLACK_KING              (TB_BPAWN + 5)
-#define BLACK_QUEEN             (TB_BPAWN + 4)
-#define BLACK_ROOK              (TB_BPAWN + 3)
-#define BLACK_BISHOP            (TB_BPAWN + 2)
-#define BLACK_KNIGHT            (TB_BPAWN + 1)
-#define BLACK_PAWN              TB_BPAWN
 
 #define PRIME_WHITE_QUEEN       11811845319353239651ull
 #define PRIME_WHITE_ROOK        10979190538029446137ull
@@ -53,29 +21,13 @@
 #define BOARD_RANK_EDGE         0x8181818181818181ull
 #define BOARD_FILE_EDGE         0xFF000000000000FFull
 #define BOARD_EDGE              (BOARD_RANK_EDGE | BOARD_FILE_EDGE)
-#define BOARD_RANK_1            0x00000000000000FFull
-#define BOARD_FILE_A            0x8080808080808080ull
 
-#define KEY_KvK                 0
-
-#define BEST_NONE               0xFFFF
-#define SCORE_ILLEGAL           0x7FFF
-
-#ifdef __cplusplus
 namespace {
 enum Color { BLACK, WHITE };
 enum PieceType { PAWN=1, KNIGHT, BISHOP, ROOK, QUEEN, KING };
 enum Piece {
   W_PAWN = 1, W_KNIGHT, W_BISHOP, W_ROOK, W_QUEEN, W_KING,
   B_PAWN = 9, B_KNIGHT, B_BISHOP, B_ROOK, B_QUEEN, B_KING };
-#else
-typedef enum Color { BLACK, WHITE } Color;
-typedef enum PieceType { PAWN=1, KNIGHT, BISHOP, ROOK, QUEEN, KING } PieceType;
-typedef enum Piece {
-  W_PAWN = 1, W_KNIGHT, W_BISHOP, W_ROOK, W_QUEEN, W_KING,
-  B_PAWN = 9, B_KNIGHT, B_BISHOP, B_ROOK, B_QUEEN, B_KING
-} Piece;
-#endif
 
 static inline Color ColorOfPiece(int piece) {
   return (Color)(!(piece >> 3));
@@ -85,9 +37,7 @@ static inline PieceType TypeOfPiece(int piece) {
   return (PieceType)(piece & 7);
 }
 
-typedef int32_t Value;
-
-typedef struct Pos
+struct Pos
 {
     uint64_t white;
     uint64_t black;
@@ -100,7 +50,7 @@ typedef struct Pos
     uint8_t rule50;
     uint8_t ep;
     bool turn;
-} Pos;
+};
 
 static inline uint64_t pieces_by_type(const Pos *pos, Color c, PieceType p) {
   uint64_t mask = (c == WHITE) ? pos->white : pos->black;
@@ -138,11 +88,6 @@ static PieceType char_to_piece_type(char c) {
 #define board(s)                ((uint64_t)1 << (s))
 #define square(r, f)            (8 * (r) + (f))
 
-#ifdef TB_KING_ATTACKS
-#define king_attacks(s)         TB_KING_ATTACKS(s)
-#define king_attacks_init()
-#else
-
 static uint64_t king_attacks_table[64];
 
 #define king_attacks(s)         king_attacks_table[(s)]
@@ -173,13 +118,6 @@ static void king_attacks_init(void)
         king_attacks_table[s] = b;
     }
 }
-
-#endif
-
-#ifdef TB_KNIGHT_ATTACKS
-#define knight_attacks(s)       TB_KNIGHT_ATTACKS(s)
-#define knight_attacks_init()
-#else
 
 static uint64_t knight_attacks_table[64];
 
@@ -219,13 +157,6 @@ static void knight_attacks_init(void)
         knight_attacks_table[s] = b;
     }
 }
-
-#endif
-
-#ifdef TB_BISHOP_ATTACKS
-#define bishop_attacks(s, occ)  TB_BISHOP_ATTACKS(s, occ)
-#define bishop_attacks_init()
-#else
 
 static uint64_t diag_attacks_table[64][64];
 static uint64_t anti_attacks_table[64][64];
@@ -378,13 +309,6 @@ static void bishop_attacks_init(void)
     }
 }
 
-#endif
-
-#ifdef TB_ROOK_ATTACKS
-#define rook_attacks(s, occ)    TB_ROOK_ATTACKS(s, occ)
-#define rook_attacks_init()
-#else
-
 static uint64_t rank_attacks_table[64][64];
 static uint64_t file_attacks_table[64][64];
 
@@ -494,19 +418,8 @@ static void rook_attacks_init(void)
     }
 }
 
-#endif
-
-#ifdef TB_QUEEN_ATTACKS
-#define queen_attacks(s, occ)   TB_QUEEN_ATTACKS(s, occ)
-#else
 #define queen_attacks(s, occ)   \
     (rook_attacks((s), (occ)) | bishop_attacks((s), (occ)))
-#endif
-
-#ifdef TB_PAWN_ATTACKS
-#define pawn_attacks(s, c)      TB_PAWN_ATTACKS(s, c)
-#define pawn_attacks_init()
-#else
 
 static uint64_t pawn_attacks_table[2][64];
 
@@ -541,17 +454,9 @@ static void pawn_attacks_init(void)
     }
 }
 
-#endif
-
-static uint64_t calc_key(const Pos *pos, bool mirror)
+static uint64_t calc_key(const Pos *pos)
 {
     uint64_t white = pos->white, black = pos->black;
-    if (mirror)
-    {
-        uint64_t tmp = white;
-        white = black;
-        black = tmp;
-    }
     return popcount(white & pos->queens)  * PRIME_WHITE_QUEEN +
            popcount(white & pos->rooks)   * PRIME_WHITE_ROOK +
            popcount(white & pos->bishops) * PRIME_WHITE_BISHOP +
@@ -567,31 +472,16 @@ static uint64_t calc_key(const Pos *pos, bool mirror)
 static uint64_t calc_key_from_pcs(int *pcs, int mirror)
 {
     mirror = (mirror? 8: 0);
-    return pcs[WHITE_QUEEN ^ mirror] * PRIME_WHITE_QUEEN +
-           pcs[WHITE_ROOK ^ mirror] * PRIME_WHITE_ROOK +
-           pcs[WHITE_BISHOP ^ mirror] * PRIME_WHITE_BISHOP +
-           pcs[WHITE_KNIGHT ^ mirror] * PRIME_WHITE_KNIGHT +
-           pcs[WHITE_PAWN ^ mirror] * PRIME_WHITE_PAWN +
-           pcs[BLACK_QUEEN ^ mirror] * PRIME_BLACK_QUEEN +
-           pcs[BLACK_ROOK ^ mirror] * PRIME_BLACK_ROOK +
-           pcs[BLACK_BISHOP ^ mirror] * PRIME_BLACK_BISHOP +
-           pcs[BLACK_KNIGHT ^ mirror] * PRIME_BLACK_KNIGHT +
-           pcs[BLACK_PAWN ^ mirror] * PRIME_BLACK_PAWN;
-}
-
-static uint64_t calc_key_from_pieces(uint8_t *piece, int num)
-{
-    uint64_t key = 0;
-    static const uint64_t keys[16] = {0,PRIME_WHITE_PAWN,PRIME_WHITE_KNIGHT,
-                                      PRIME_WHITE_BISHOP,PRIME_WHITE_ROOK,
-                                      PRIME_WHITE_QUEEN,0,0,PRIME_BLACK_PAWN,
-                                      PRIME_BLACK_KNIGHT,PRIME_BLACK_BISHOP,
-                                      PRIME_BLACK_ROOK,PRIME_BLACK_QUEEN,0};
-    for (int i = 0; i < num; i++) {
-      assert(piece[i]<16);
-      key += keys[piece[i]];
-    }
-    return key;
+    return pcs[W_QUEEN ^ mirror] * PRIME_WHITE_QUEEN +
+           pcs[W_ROOK ^ mirror] * PRIME_WHITE_ROOK +
+           pcs[W_BISHOP ^ mirror] * PRIME_WHITE_BISHOP +
+           pcs[W_KNIGHT ^ mirror] * PRIME_WHITE_KNIGHT +
+           pcs[W_PAWN ^ mirror] * PRIME_WHITE_PAWN +
+           pcs[B_QUEEN ^ mirror] * PRIME_BLACK_QUEEN +
+           pcs[B_ROOK ^ mirror] * PRIME_BLACK_ROOK +
+           pcs[B_BISHOP ^ mirror] * PRIME_BLACK_BISHOP +
+           pcs[B_KNIGHT ^ mirror] * PRIME_BLACK_KNIGHT +
+           pcs[B_PAWN ^ mirror] * PRIME_BLACK_PAWN;
 }
 
 #define make_move(promote, from, to)                                    \
@@ -612,10 +502,6 @@ static inline int type_of_piece_moved(Pos *pos, TbMove move) {
   assert(0);
   return 0;
 }
-
-#define MAX_MOVES               TB_MAX_MOVES
-#define MOVE_STALEMATE          0xFFFF
-#define MOVE_CHECKMATE          0xFFFE
 
 static TbMove *add_move(TbMove *moves, bool promotes, unsigned from,
     unsigned to)
@@ -852,55 +738,6 @@ static bool is_check(const Pos *pos)
     return false;
 }
 
-static bool is_valid(const Pos *pos)
-{
-    if (popcount(pos->kings) != 2)
-        return false;
-    if (popcount(pos->kings & pos->white) != 1)
-        return false;
-    if (popcount(pos->kings & pos->black) != 1)
-        return false;
-    if ((pos->white & pos->black) != 0)
-        return false;
-    if ((pos->kings & pos->queens) != 0)
-        return false;
-    if ((pos->kings & pos->rooks) != 0)
-        return false;
-    if ((pos->kings & pos->bishops) != 0)
-        return false;
-    if ((pos->kings & pos->knights) != 0)
-        return false;
-    if ((pos->kings & pos->pawns) != 0)
-        return false;
-    if ((pos->queens & pos->rooks) != 0)
-        return false;
-    if ((pos->queens & pos->bishops) != 0)
-        return false;
-    if ((pos->queens & pos->knights) != 0)
-        return false;
-    if ((pos->queens & pos->pawns) != 0)
-        return false;
-    if ((pos->rooks & pos->bishops) != 0)
-        return false;
-    if ((pos->rooks & pos->knights) != 0)
-        return false;
-    if ((pos->rooks & pos->pawns) != 0)
-        return false;
-    if ((pos->bishops & pos->knights) != 0)
-        return false;
-    if ((pos->bishops & pos->pawns) != 0)
-        return false;
-    if ((pos->knights & pos->pawns) != 0)
-        return false;
-    if (pos->pawns & BOARD_FILE_EDGE)
-        return false;
-    if ((pos->white | pos->black) !=
-        (pos->kings | pos->queens | pos->rooks | pos->bishops | pos->knights |
-         pos->pawns))
-        return false;
-    return is_legal(pos);
-}
-
 #define do_bb_move(b, from, to)                                         \
     (((b) & (~board(to)) & (~board(from))) |                            \
         ((((b) >> (from)) & 0x1) << (to)))
@@ -958,9 +795,7 @@ static bool do_move(Pos *pos, const Pos *pos0, TbMove move)
         pos->rule50 = 0;
     else
         pos->rule50 = pos0->rule50 + 1;
-    if (!is_legal(pos))
-        return false;
-    return true;
+    return is_legal(pos);
 }
 
 static bool legal_move(const Pos *pos, TbMove move) {
@@ -972,9 +807,9 @@ static bool is_mate(const Pos *pos)
 {
     if (!is_check(pos))
         return false;
-    uint16_t moves0[MAX_MOVES];
-    uint16_t *moves = moves0;
-    uint16_t *end = gen_moves(pos, moves);
+    TbMove moves0[TB_MAX_MOVES];
+    TbMove *moves = moves0;
+    TbMove *end = gen_moves(pos, moves);
     for (; moves < end; moves++)
     {
         Pos pos1;
@@ -997,7 +832,4 @@ static TbMove *gen_legal(const Pos *pos, TbMove *moves)
   return results;
 }
 
-#ifdef __cplusplus
-};
-#endif
-
+}  // namespace

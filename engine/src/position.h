@@ -9,13 +9,12 @@
 #include <string>
 #include <string_view>
 
+inline constexpr const char *StartFen =
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
 namespace detail_pos {
 
-inline uint64_t piece_key(int piece, int sq) noexcept {
-  return zobrist_keys[get_zobrist_key(piece, sq)];
-}
-
-inline void revoke_castle_wing(BoardState &pos, int side_color, int wing,
+inline void revoke_castle_wing(Position &pos, int side_color, int wing,
                                uint64_t &hash_acc) noexcept {
   const int rook_sq = pos.castling_squares[side_color][wing];
   if (rook_sq == SquareNone) return;
@@ -23,35 +22,22 @@ inline void revoke_castle_wing(BoardState &pos, int side_color, int wing,
   pos.castling_squares[side_color][wing] = SquareNone;
 }
 
-inline bool parse_unsigned_dec(std::string_view token, uint64_t &out) noexcept {
-  if (token.empty()) return false;
-  uint64_t acc = 0;
-  for (char ch : token) {
-    if (ch < '0' || ch > '9') return false;
-    const uint64_t digit = static_cast<uint64_t>(ch - '0');
-    if (acc > (UINT64_MAX - digit) / 10ULL) return false;
-    acc = acc * 10ULL + digit;
-  }
-  out = acc;
-  return true;
-}
-
-inline bool apply_fen_castling(BoardState &parsed, const std::string &rights) noexcept {
+inline bool apply_fen_castling(Position &parsed, const std::string &rights) noexcept {
   if (rights == "-") return true;
 
   for (unsigned char raw_ch : rights) {
     const int stm = std::islower(raw_ch) ? Colors::Black : Colors::White;
     const char token = static_cast<char>(std::tolower(raw_ch));
-    const int king_sq = get_lsb(parsed.colors_bb[stm] & parsed.pieces_bb[PieceTypes::King]);
+    const int king_sq = get_king_pos(parsed, stm);
     const int back_rank_base = 56 * stm;
     if (get_rank(king_sq) != 7 * stm) return false;
 
     int rook_sq = SquareNone;
     if (token >= 'a' && token <= 'h') {
-      if (!thread_data.is_frc) return false;
+      if (!settings.chess960) return false;
       rook_sq = back_rank_base + (token - 'a');
     } else if (token == 'k' || token == 'q') {
-      if (!thread_data.is_frc) {
+      if (!settings.chess960) {
         if (king_sq != back_rank_base + 4) return false;
         rook_sq = back_rank_base + (token == 'k' ? 7 : 0);
       } else {
@@ -65,15 +51,7 @@ inline bool apply_fen_castling(BoardState &parsed, const std::string &rights) no
       return false;
     }
 
-    if (!is_valid_square(rook_sq) || parsed.board[rook_sq] != Pieces::WRook + stm ||
-        rook_sq == king_sq) {
-      return false;
-    }
-    if (!thread_data.is_frc &&
-        (king_sq != back_rank_base + 4 ||
-         (rook_sq != back_rank_base && rook_sq != back_rank_base + 7))) {
-      return false;
-    }
+    if (rook_sq == SquareNone || parsed.board[rook_sq] != Pieces::WRook + stm) return false;
 
     const int wing = (rook_sq > king_sq) ? Sides::Kingside : Sides::Queenside;
     if (parsed.castling_squares[stm][wing] != SquareNone) return false;
@@ -83,7 +61,7 @@ inline bool apply_fen_castling(BoardState &parsed, const std::string &rights) no
   return true;
 }
 
-inline void execute_null_move(BoardState &pos) noexcept {
+inline void execute_null_move(Position &pos) noexcept {
   if (pos.halfmoves < UINT16_MAX) ++pos.halfmoves;
   pos.zobrist_key ^= ep_key(pos);
   pos.ep_square = SquareNone;
@@ -91,7 +69,7 @@ inline void execute_null_move(BoardState &pos) noexcept {
   pos.zobrist_key ^= zobrist_keys[side_index];
 }
 
-inline void execute_castle_move(BoardState &pos, int stm, int king_from,
+inline void execute_castle_move(Position &pos, int stm, int king_from,
                                 int rook_from) noexcept {
   const int wing = (rook_from > king_from) ? Sides::Kingside : Sides::Queenside;
   const int king_dest = 56 * stm + 2 + 4 * wing;
@@ -118,14 +96,14 @@ inline void execute_castle_move(BoardState &pos, int stm, int king_from,
 
 }  // namespace detail_pos
 
-inline std::string internal_to_uci(const BoardState &, Action move) {
+inline std::string internal_to_uci(Move move) {
   if (move == MoveNone) return "0000";
 
   const int src = extract_from(move);
   int dst = extract_to(move);
 
   const int kind = extract_type(move);
-  if (kind == MoveTypes::Castling && !thread_data.is_frc) {
+  if (kind == MoveTypes::Castling && !settings.chess960) {
     dst += (get_file(dst) == 0) ? 2 : -1;
   }
 
@@ -142,12 +120,7 @@ inline std::string internal_to_uci(const BoardState &, Action move) {
   return text;
 }
 
-inline int get_king_pos(const BoardState &pos, int side_color) noexcept {
-  return get_lsb(pos.colors_bb[side_color] & pos.pieces_bb[PieceTypes::King]);
-}
-
-inline void print_board(const BoardState &pos) {
-  constexpr std::string_view kGlyphs = "  PpNnBbRrQqKk";
+inline void print_board(const Position &pos) {
   constexpr std::string_view kSep = "+---+---+---+---+---+---+---+---+\n";
 
   std::string buf;
@@ -155,35 +128,49 @@ inline void print_board(const BoardState &pos) {
   for (int row = 7; row >= 0; --row) {
     buf += kSep;
     for (int col = 0; col < 8; ++col) {
-      const int pc = pos.board[row * 8 + col];
       buf += "| ";
-      if (pc >= Pieces::WPawn && pc <= Pieces::BKing) {
-        buf.push_back(kGlyphs[pc]);
-        buf.push_back(' ');
-      } else if (pc == Pieces::Blank) {
-        buf += "  ";
-      } else {
-        buf += "# ";
-      }
+      buf.push_back(Pieces::Letters[pos.board[row * 8 + col]]);
+      buf.push_back(' ');
     }
     buf += "|\n";
   }
   buf += kSep;
-  buf.push_back('\n');
-  safe_printf("%s", buf.c_str());
+  uci_printf("%s\n", buf.c_str());
 }
 
-inline uint64_t attacks_square(const BoardState &pos, int sq, int color) noexcept {
+inline uint64_t attacks_square(const Position &pos, int sq, int color) noexcept {
   return attackers_to(pos, sq, color, pos.colors_bb[0] | pos.colors_bb[1]);
 }
 
-inline uint64_t attacks_square(const BoardState &pos, int sq, int color,
+inline uint64_t attacks_square(const Position &pos, int sq, int color,
                                uint64_t occ) noexcept {
   return attackers_to(pos, sq, color, occ) & occ;
 }
 
-inline bool set_board(BoardState &position, ThreadInfo &thread_info,
-                      const std::string &fen_str) {
+// Pieces that give check to the side to move.
+inline uint64_t get_checkers(const Position &pos) noexcept {
+  return attacks_square(pos, get_king_pos(pos, pos.color), pos.color ^ 1);
+}
+
+// Whether the pieces could stand like this in a game: one king each, no pawn on the
+// first or last rank, the side that just moved not in check, and a pawn that just
+// passed the en passant square.
+inline bool is_plausible(const Position &pos) noexcept {
+  for (const uint64_t side : pos.colors_bb) {
+    if (pop_count(side & pos.pieces_bb[PieceTypes::King]) != 1) return false;
+  }
+  if (pos.pieces_bb[PieceTypes::Pawn] & (Ranks[0] | Ranks[7])) return false;
+  if (attacks_square(pos, get_king_pos(pos, pos.color ^ 1), pos.color)) return false;
+  if (pos.ep_square == SquareNone) return true;
+
+  const int victim_sq = ep_victim_square(pos, pos.ep_square);
+  const int push_origin = 2 * pos.ep_square - victim_sq;
+  return !pos.board[pos.ep_square] && !pos.board[push_origin] &&
+         pos.board[victim_sq] == Pieces::WPawn + (pos.color ^ 1);
+}
+
+// Leaves the position unchanged and returns false if the FEN is not valid.
+inline bool set_board(Position &position, const std::string &fen_str) {
   std::istringstream parser(fen_str);
   std::string placement, turn_str, castle_str, ep_str;
   std::string half_str = "0", full_str = "1", trailing;
@@ -192,11 +179,10 @@ inline bool set_board(BoardState &position, ThreadInfo &thread_info,
     if (!(parser >> full_str) || (parser >> trailing)) return false;
   }
 
-  BoardState parsed{};
+  Position parsed{};
   parsed.ep_square = SquareNone;
   for (auto &row : parsed.castling_squares) row.fill(SquareNone);
 
-  constexpr std::string_view kPieceChars = "PpNnBbRrQqKk";
   int rank = 7;
   int file = 0;
   for (char ch : placement) {
@@ -212,31 +198,17 @@ inline bool set_board(BoardState &position, ThreadInfo &thread_info,
       continue;
     }
 
-    const size_t idx = kPieceChars.find(ch);
-    if (idx == std::string_view::npos || file >= 8) return false;
+    const size_t pc = Pieces::Letters.find(ch);
+    if (pc == std::string_view::npos || file >= 8) return false;
 
-    const int pc = static_cast<int>(idx) + 2;
     const int sq = rank * 8 + file++;
-    parsed.board[sq] = pc;
+    parsed.board[sq] = static_cast<uint8_t>(pc);
     parsed.colors_bb[get_color(pc)] |= 1ULL << sq;
     parsed.pieces_bb[get_piece_type(pc)] |= 1ULL << sq;
-    if (get_piece_type(pc) != PieceTypes::King) ++parsed.material_count[pc - 2];
   }
 
   if (rank != 0 || file != 8 || (turn_str != "w" && turn_str != "b")) return false;
   parsed.color = (turn_str == "b") ? Colors::Black : Colors::White;
-
-  for (int side = 0; side < 2; ++side) {
-    if (pop_count(parsed.colors_bb[side] & parsed.pieces_bb[PieceTypes::King]) != 1) {
-      return false;
-    }
-  }
-  if (parsed.pieces_bb[PieceTypes::Pawn] & (Ranks[0] | Ranks[7])) return false;
-  if (attacks_square(parsed, get_king_pos(parsed, parsed.color ^ 1), parsed.color)) {
-    return false;
-  }
-
-  if (!detail_pos::apply_fen_castling(parsed, castle_str)) return false;
 
   if (ep_str != "-") {
     if (ep_str.size() != 2 || ep_str[0] < 'a' || ep_str[0] > 'h' ||
@@ -244,35 +216,22 @@ inline bool set_board(BoardState &position, ThreadInfo &thread_info,
       return false;
     }
     parsed.ep_square = (ep_str[1] - '1') * 8 + (ep_str[0] - 'a');
-    const int victim_sq = parsed.ep_square + (parsed.color ? 8 : -8);
-    const int push_origin = parsed.ep_square + (parsed.color ? -8 : 8);
-    if (parsed.board[parsed.ep_square] || parsed.board[push_origin] ||
-        parsed.board[victim_sq] != Pieces::WPawn + (parsed.color ^ 1)) {
-      return false;
-    }
   }
+  if (!is_plausible(parsed) || !detail_pos::apply_fen_castling(parsed, castle_str)) return false;
 
   uint64_t half_val = 0;
-  uint64_t full_val = 1;
-  if (!detail_pos::parse_unsigned_dec(half_str, half_val) ||
-      !detail_pos::parse_unsigned_dec(full_str, full_val) ||
-      full_val == 0 || full_val > UINT32_MAX) {
+  if (!parse_int(half_str, half_val) || !parse_int(full_str, parsed.fullmove) ||
+      parsed.fullmove == 0) {
     return false;
   }
-
   parsed.halfmoves = static_cast<uint16_t>(std::min<uint64_t>(half_val, UINT16_MAX));
-  parsed.fullmove = static_cast<uint32_t>(full_val);
   calculate(parsed);
 
   position = parsed;
-  thread_info.game_ply = 0;
-  thread_info.search_ply = 0;
-  thread_info.game_hist.fill({});
   return true;
 }
 
-inline std::string export_fen(const BoardState &pos, const ThreadInfo &) {
-  constexpr std::string_view kGlyphs = "  PpNnBbRrQqKk";
+inline std::string export_fen(const Position &pos) {
   std::string out;
   out.reserve(80);
 
@@ -288,7 +247,7 @@ inline std::string export_fen(const BoardState &pos, const ThreadInfo &) {
         out.push_back(static_cast<char>('0' + blanks));
         blanks = 0;
       }
-      out.push_back(kGlyphs[pc]);
+      out.push_back(Pieces::Letters[pc]);
     }
     if (blanks) out.push_back(static_cast<char>('0' + blanks));
     if (row) out.push_back('/');
@@ -301,7 +260,7 @@ inline std::string export_fen(const BoardState &pos, const ThreadInfo &) {
     for (int wing : {Sides::Kingside, Sides::Queenside}) {
       const int rook_sq = pos.castling_squares[side][wing];
       if (rook_sq == SquareNone) continue;
-      if (thread_data.is_frc) {
+      if (settings.chess960) {
         castle_text.push_back(static_cast<char>((side ? 'a' : 'A') + get_file(rook_sq)));
       } else {
         const char ch = (wing == Sides::Kingside) ? 'k' : 'q';
@@ -326,28 +285,18 @@ inline std::string export_fen(const BoardState &pos, const ThreadInfo &) {
   return out;
 }
 
-constexpr inline bool is_cap(const BoardState &pos, Action move) noexcept {
-  if (move == MoveNone || extract_type(move) == MoveTypes::Castling) return false;
-  const int dst = extract_to(move);
-  const int src = extract_from(move);
-
-  if (pos.board[dst] != Pieces::Blank) return true;
-  if (extract_type(move) == MoveTypes::Promotion) return true;
-  return dst == pos.ep_square && pos.board[src] == Pieces::WPawn + pos.color;
+// Captures and all promotions, the moves of the capture stage.
+constexpr inline bool is_cap(const Position &pos, Move move) noexcept {
+  const int kind = extract_type(move);
+  if (kind == MoveTypes::Normal) return pos.board[extract_to(move)] != Pieces::Blank;
+  return kind != MoveTypes::Castling;
 }
 
-[[nodiscard]] constexpr inline int captured_piece_type(const Position &pos,
-                                                       Action move) noexcept {
-  if (extract_type(move) == MoveTypes::EnPassant) return PieceTypes::Pawn;
-  return get_piece_type(pos.board[static_cast<size_t>(extract_to(move))]);
-}
-
-inline bool can_castle(const BoardState &pos, int king_sq, int rook_sq) noexcept {
+inline bool can_castle(const Position &pos, int king_sq, int rook_sq) noexcept {
   const int stm = pos.color;
   const int wing = (rook_sq > king_sq) ? Sides::Kingside : Sides::Queenside;
   if (pos.board[king_sq] != Pieces::WKing + stm ||
-      pos.castling_squares[stm][wing] != rook_sq ||
-      !is_valid_square(rook_sq) || pos.board[rook_sq] != Pieces::WRook + stm) {
+      pos.castling_squares[stm][wing] != rook_sq) {
     return false;
   }
 
@@ -372,7 +321,7 @@ inline bool can_castle(const BoardState &pos, int king_sq, int rook_sq) noexcept
   return !attacks_square(pos, king_dest, stm ^ 1, without_pair | (1ULL << rook_dest));
 }
 
-inline void make_move(BoardState &pos, Action move) noexcept {
+inline void make_move(Position &pos, Move move) noexcept {
   if (move == MoveNone) {
     detail_pos::execute_null_move(pos);
     return;
@@ -394,13 +343,9 @@ inline void make_move(BoardState &pos, Action move) noexcept {
          (moved_type == PieceTypes::Pawn && get_rank(dst) == (stm ? 0 : 7)));
   assert(moved_type != PieceTypes::Pawn || kind == MoveTypes::Promotion ||
          get_rank(dst) != (stm ? 0 : 7));
-  assert([&]() {
-    if (kind != MoveTypes::EnPassant) return true;
-    const int ep_victim = dst + (stm ? Directions::North : Directions::South);
-    return dst == pos.ep_square && pos.board[dst] == Pieces::Blank &&
-           is_valid_square(ep_victim) &&
-           pos.board[ep_victim] == Pieces::WPawn + (stm ^ 1);
-  }());
+  assert(kind != MoveTypes::EnPassant ||
+         (dst == pos.ep_square && pos.board[dst] == Pieces::Blank &&
+          pos.board[ep_victim_square(pos, dst)] == Pieces::WPawn + (stm ^ 1)));
 
   if (pos.halfmoves < UINT16_MAX) ++pos.halfmoves;
   if (stm && pos.fullmove < UINT32_MAX) ++pos.fullmove;
@@ -411,49 +356,24 @@ inline void make_move(BoardState &pos, Action move) noexcept {
   }
 
   uint64_t next_hash = pos.zobrist_key ^ ep_key(pos);
-  uint64_t next_pawn_hash = pos.pawn_key;
   const int opp = stm ^ 1;
 
-  int captured_pc = Pieces::Blank;
-  int captured_sq = SquareNone;
-  int next_ep = SquareNone;
-
-  if (pos.board[dst] != Pieces::Blank) {
+  const int captured_sq = kind == MoveTypes::EnPassant ? ep_victim_square(pos, dst) : dst;
+  const int captured_pc = pos.board[captured_sq];
+  if (captured_pc != Pieces::Blank) {
     pos.halfmoves = 0;
-    captured_pc = pos.board[dst];
-    captured_sq = dst;
-    --pos.material_count[captured_pc - 2];
-
-    const uint64_t cap_zob = detail_pos::piece_key(captured_pc, captured_sq);
-    next_hash ^= cap_zob;
-    const int cap_pt = get_piece_type(captured_pc);
-    if (cap_pt == PieceTypes::Pawn) {
-      next_pawn_hash ^= cap_zob;
-    } else {
-      pos.non_pawn_key[opp] ^= cap_zob;
-      if (is_major_corr_piece(cap_pt)) pos.major_key ^= cap_zob;
-      if (is_minor_corr_piece(cap_pt)) pos.minor_key ^= cap_zob;
-    }
-  } else if (kind == MoveTypes::EnPassant) {
-    --pos.material_count[opp];
-    captured_sq = dst + (stm ? Directions::North : Directions::South);
-    captured_pc = pos.board[captured_sq];
-
-    const uint64_t cap_zob = detail_pos::piece_key(captured_pc, captured_sq);
-    next_hash ^= cap_zob;
-    next_pawn_hash ^= cap_zob;
     pos.board[captured_sq] = Pieces::Blank;
+    const uint64_t cap_zob = piece_key(captured_pc, captured_sq);
+    next_hash ^= cap_zob;
+    toggle_correction_keys(pos, captured_pc, cap_zob);
   }
 
-  pos.board[src] = Pieces::Blank;
+  int next_ep = SquareNone;
   int placed_pc = moved_pc;
-
   if (moved_type == PieceTypes::Pawn) {
     pos.halfmoves = 0;
     if (kind == MoveTypes::Promotion) {
-      placed_pc = extract_promo(move) * 2 + 4 + stm;
-      --pos.material_count[stm];
-      ++pos.material_count[placed_pc - 2];
+      placed_pc = PromoPieceTypes[extract_promo(move)] * 2 + stm;
     } else if (dst == src + Directions::North * 2 ||
                dst == src + Directions::South * 2) {
       next_ep = (dst + src) >> 1;
@@ -463,71 +383,70 @@ inline void make_move(BoardState &pos, Action move) noexcept {
     detail_pos::revoke_castle_wing(pos, stm, Sides::Kingside, next_hash);
   }
 
+  pos.board[src] = Pieces::Blank;
   pos.board[dst] = placed_pc;
 
-  if (src == pos.castling_squares[stm][Sides::Queenside] ||
-      src == pos.castling_squares[stm][Sides::Kingside]) {
-    const int own_king = get_king_pos(pos, stm);
-    const int wing = (src < own_king) ? Sides::Queenside : Sides::Kingside;
-    detail_pos::revoke_castle_wing(pos, stm, wing, next_hash);
-  }
-
-  if (dst == pos.castling_squares[opp][Sides::Queenside] ||
-      dst == pos.castling_squares[opp][Sides::Kingside]) {
-    const int wing =
-        (dst < get_king_pos(pos, opp)) ? Sides::Queenside : Sides::Kingside;
-    detail_pos::revoke_castle_wing(pos, opp, wing, next_hash);
-  }
-
-  const uint64_t src_zob = detail_pos::piece_key(moved_pc, src);
-  const uint64_t dst_zob = detail_pos::piece_key(placed_pc, dst);
-  next_hash ^= src_zob ^ dst_zob ^ zobrist_keys[side_index];
-
-  if (moved_type == PieceTypes::Pawn) {
-    next_pawn_hash ^= src_zob;
-    const int placed_pt = get_piece_type(placed_pc);
-    if (placed_pt == PieceTypes::Pawn) {
-      next_pawn_hash ^= dst_zob;
-    } else {
-      pos.non_pawn_key[stm] ^= dst_zob;
-      if (is_major_corr_piece(placed_pt)) pos.major_key ^= dst_zob;
-      if (is_minor_corr_piece(placed_pt)) pos.minor_key ^= dst_zob;
+  // A rook that leaves its square or is captured there ends that castling right.
+  for (const int wing : {Sides::Queenside, Sides::Kingside}) {
+    if (src == pos.castling_squares[stm][wing]) {
+      detail_pos::revoke_castle_wing(pos, stm, wing, next_hash);
     }
-  } else {
-    const uint64_t delta_zob = src_zob ^ dst_zob;
-    pos.non_pawn_key[stm] ^= delta_zob;
-    if (is_major_corr_piece(moved_type)) pos.major_key ^= delta_zob;
-    if (is_minor_corr_piece(moved_type)) pos.minor_key ^= delta_zob;
+    if (dst == pos.castling_squares[opp][wing]) {
+      detail_pos::revoke_castle_wing(pos, opp, wing, next_hash);
+    }
   }
 
-  update_bb(pos, moved_pc, src, placed_pc, dst, captured_pc, captured_sq);
+  const uint64_t src_zob = piece_key(moved_pc, src);
+  const uint64_t dst_zob = piece_key(placed_pc, dst);
+  next_hash ^= src_zob ^ dst_zob ^ zobrist_keys[side_index];
+  toggle_correction_keys(pos, moved_pc, src_zob);
+  toggle_correction_keys(pos, placed_pc, dst_zob);
+
+  pos.colors_bb[stm] ^= (1ULL << src) | (1ULL << dst);
+  pos.pieces_bb[moved_type] ^= 1ULL << src;
+  pos.pieces_bb[get_piece_type(placed_pc)] ^= 1ULL << dst;
+  if (captured_pc != Pieces::Blank) {
+    pos.colors_bb[opp] ^= 1ULL << captured_sq;
+    pos.pieces_bb[get_piece_type(captured_pc)] ^= 1ULL << captured_sq;
+  }
 
   pos.color = opp;
   pos.ep_square = next_ep;
-  next_hash ^= ep_key(pos);
-  pos.zobrist_key = next_hash;
-  pos.pawn_key = next_pawn_hash;
+  pos.zobrist_key = next_hash ^ ep_key(pos);
 
-  safe_TT_prefetch(next_hash);
+  __builtin_prefetch(&TT.bucket(pos.zobrist_key), 0, 1);
 }
 
-inline void record_and_make_move(BoardState &pos, ThreadInfo &ti,
-                                 Action move) noexcept {
+// Appends a position and the move played in it to the game history.
+inline void record_move(const Position &pos, ThreadInfo &ti, Move move) noexcept {
+  StateRecord &rec = ti.game_hist[ti.game_ply++];
+  rec.position_key = pos.zobrist_key;
+  rec.played_move = move;
+  rec.piece_moved = move == MoveNone ? Pieces::Blank : pos.board[extract_from(move)];
+}
+
+// The move played some plies ago, or nullptr if there was none or a null move.
+inline const StateRecord *played_before(const ThreadInfo &ti, int plies) noexcept {
+  if (ti.game_ply < plies) return nullptr;
+  const StateRecord &rec = ti.game_hist[ti.game_ply - plies];
+  return rec.played_move != MoveNone ? &rec : nullptr;
+}
+
+// Plays a game move. Long games drop their older half, so that a search always
+// finds room for MaxSearchPly more records.
+inline void record_and_make_move(Position &pos, ThreadInfo &ti,
+                                 Move move) noexcept {
   if (ti.game_ply >= MaxGameLen - MaxSearchPly - 2) {
     std::move(ti.game_hist.begin() + MaxGameLen / 2, ti.game_hist.end(),
               ti.game_hist.begin());
     ti.game_ply -= MaxGameLen / 2;
   }
-  StateRecord &rec = ti.game_hist[ti.game_ply];
-  rec = {};
-  rec.position_key = pos.zobrist_key;
-  rec.played_move = move;
-  rec.piece_moved = pos.board[extract_from(move)];
-  if (ti.game_ply + 1 < MaxGameLen) ++ti.game_ply;
+  record_move(pos, ti, move);
   make_move(pos, move);
 }
 
-inline bool is_pseudo_legal(const BoardState &pos, Action move,
+// Whether a stored move could have come from movegen() in this position.
+inline bool is_pseudo_legal(const Position &pos, Move move,
                             uint64_t checkers) noexcept {
   if (move == MoveNone) return false;
   const int src = extract_from(move);
@@ -545,18 +464,13 @@ inline bool is_pseudo_legal(const BoardState &pos, Action move,
   // Double check permits only a non-castling king step.
   if (checkers & (checkers - 1)) {
     return kind == MoveTypes::Normal && ptype == PieceTypes::King &&
-           (KING_ATK_SAFE(src) & (1ULL << dst));
+           (get_king_attacks(src) & (1ULL << dst));
   }
 
   if (kind == MoveTypes::Castling) return !checkers && can_castle(pos, src, dst);
 
   if (kind == MoveTypes::EnPassant) {
-    if (pos.ep_square == SquareNone || !is_valid_square(pos.ep_square)) return false;
-    const int ep_victim = dst + (stm ? Directions::North : Directions::South);
-    return dst == pos.ep_square && ptype == PieceTypes::Pawn &&
-           (PAWN_ATK_SAFE(stm, src) & (1ULL << dst)) &&
-           is_valid_square(ep_victim) &&
-           pos.board[ep_victim] == Pieces::WPawn + (stm ^ 1);
+    return dst == pos.ep_square && (ep_takers(pos) & (1ULL << src));
   }
 
   if (kind == MoveTypes::Promotion &&
@@ -564,13 +478,10 @@ inline bool is_pseudo_legal(const BoardState &pos, Action move,
     return false;
   }
 
-  if (ptype == PieceTypes::King) return (KING_ATK_SAFE(src) & (1ULL << dst)) != 0;
+  if (ptype == PieceTypes::King) return (get_king_attacks(src) & (1ULL << dst)) != 0;
 
-  if (checkers) {
-    const int king_sq = get_king_pos(pos, stm);
-    if (!is_valid_square(king_sq)) return false;
-    const int checker_sq = get_lsb(checkers);
-    if (!(BetweenBBs[king_sq][checker_sq] & (1ULL << dst))) return false;
+  if (checkers && !(BetweenBBs[get_king_pos(pos, stm)][get_lsb(checkers)] & (1ULL << dst))) {
+    return false;
   }
 
   const uint64_t occ = pos.colors_bb[0] | pos.colors_bb[1];
@@ -581,7 +492,7 @@ inline bool is_pseudo_legal(const BoardState &pos, Action move,
 
     const uint64_t step1 = shift_pawns(1ULL << src, push_dir) & empty;
     const uint64_t step2 = shift_pawns(step1 & third_rank, push_dir) & empty;
-    const uint64_t caps = PAWN_ATK_SAFE(stm, src) & pos.colors_bb[stm ^ 1];
+    const uint64_t caps = get_pawn_attacks(stm, src) & pos.colors_bb[stm ^ 1];
     uint64_t reach = step1 | step2 | caps;
     if (kind != MoveTypes::Promotion) reach &= ~(Ranks[0] | Ranks[7]);
     return ((reach >> dst) & 1ULL) != 0;
@@ -590,7 +501,7 @@ inline bool is_pseudo_legal(const BoardState &pos, Action move,
   uint64_t atk = 0;
   switch (ptype) {
     case PieceTypes::Knight:
-      atk = KNIGHT_ATK_SAFE(src);
+      atk = get_knight_attacks(src);
       break;
     case PieceTypes::Bishop:
       atk = get_bishop_attacks(src, occ);
@@ -607,41 +518,24 @@ inline bool is_pseudo_legal(const BoardState &pos, Action move,
   return (atk & (1ULL << dst)) != 0;
 }
 
-inline bool is_legal(const BoardState &pos, Action move,
-                     uint64_t checkers = ~0ULL) noexcept {
-  if (move == MoveNone) return false;
+// Whether a pseudo-legal move leaves the own king safe. Castling is only ever
+// generated or accepted when it is legal.
+inline bool is_legal(const Position &pos, Move move, uint64_t checkers) noexcept {
+  const int kind = extract_type(move);
+  if (kind == MoveTypes::Castling) return true;
+
   const int src = extract_from(move);
   const int dst = extract_to(move);
-
   const int stm = pos.color;
-  const int pc = pos.board[src];
-  if (!pc || get_color(pc) != stm) return false;
+  const bool king_moves = pos.board[src] == Pieces::WKing + stm;
+  const int king_sq = king_moves ? dst : get_king_pos(pos, stm);
 
-  const int kind = extract_type(move);
-  if (kind == MoveTypes::Castling) return can_castle(pos, src, dst);
-  if (pos.board[dst] == Pieces::WKing + (stm ^ 1) ||
-      (pos.board[dst] && get_color(pos.board[dst]) == stm)) {
-    return false;
-  }
-
-  const int ptype = get_piece_type(pc);
-  const int king_sq = (ptype == PieceTypes::King) ? dst : get_king_pos(pos, stm);
-  if (!is_valid_square(king_sq)) return false;
-
-  if (!checkers && ptype != PieceTypes::King && kind != MoveTypes::EnPassant &&
+  if (!checkers && !king_moves && kind != MoveTypes::EnPassant &&
       !((BishopAttacks[king_sq][0] | RookAttacks[king_sq][0]) & (1ULL << src))) {
     return true;
   }
 
   uint64_t occ = ((pos.colors_bb[0] | pos.colors_bb[1]) & ~(1ULL << src)) | (1ULL << dst);
-  if (kind == MoveTypes::EnPassant) {
-    const int ep_victim = dst + (stm ? Directions::North : Directions::South);
-    if (!is_valid_square(ep_victim) ||
-        pos.board[ep_victim] != Pieces::WPawn + (stm ^ 1)) {
-      return false;
-    }
-    occ &= ~(1ULL << ep_victim);
-  }
-
+  if (kind == MoveTypes::EnPassant) occ ^= 1ULL << ep_victim_square(pos, dst);
   return !(attacks_square(pos, king_sq, stm ^ 1, occ) & ~(1ULL << dst));
 }

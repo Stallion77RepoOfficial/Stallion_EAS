@@ -1,10 +1,5 @@
 EXE := stallion_eas_mac
 CXX := clang++
-CXXFLAGS := -O3 -std=c++23 -ffast-math -pthread -fvisibility=hidden -fvisibility-inlines-hidden
-ARCH_FLAGS ?= $(if $(filter arm64,$(shell uname -m)),-mcpu=apple-m1,)
-LDFLAGS := -Wl,-dead_strip
-LDLIBS := -lm
-STRIP := strip
+ARCH_FLAGS := $(if $(filter arm64,$(shell uname -m)),-mcpu=apple-m1,-march=x86-64-v3)
+LDFLAGS := -Wl,-dead_strip,-x
 include Makefile.rules
-.PHONY: mac
-mac: all

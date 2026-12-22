@@ -1,36 +1,25 @@
-
-
 #include <assert.h>
-#ifdef __cplusplus
 #include <atomic>
 #include <algorithm>
-#else
-#include <stdatomic.h>
-#endif
+#include <bit>
+#include <mutex>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(TB_NO_STDBOOL) && !defined(__cplusplus)
-typedef uint8_t bool;
-#define true 1
-#define false 0
-#else
-#include <stdbool.h>
-#endif
 #include "tbprobe.h"
 
-void safe_fflush();
+static_assert(std::endian::native == std::endian::little,
+              "Table data is read as native little-endian integers");
 
 #define TB_PIECES 7
-#define TB_HASHBITS  (TB_PIECES < 7 ?  11 : 12)
-#define TB_MAX_PIECE (TB_PIECES < 7 ? 254 : 650)
-#define TB_MAX_PAWN  (TB_PIECES < 7 ? 256 : 861)
+#define TB_HASHBITS  12
+#define TB_MAX_PIECE 650
+#define TB_MAX_PAWN  861
 #define TB_MAX_SYMS  4096
 
 #ifndef _WIN32
 #include <fcntl.h>
-#include <pthread.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -49,180 +38,20 @@ typedef size_t map_t;
 typedef HANDLE map_t;
 #endif
 
-#ifdef __cplusplus
 using namespace std;
-#endif
-
-#define DECOMP64
-
-#ifndef TB_NO_THREADS
-#if defined(__cplusplus) && (__cplusplus >= 201103L)
-
-#include <mutex>
-#define LOCK_T std::mutex
-#define LOCK_INIT(x)
-#define LOCK_DESTROY(x)
-#define LOCK(x) x.lock()
-#define UNLOCK(x) x.unlock()
-
-#else
-#ifndef _WIN32
-#define LOCK_T pthread_mutex_t
-#define LOCK_INIT(x) pthread_mutex_init(&(x), NULL)
-#define LOCK_DESTROY(x) pthread_mutex_destroy(&(x))
-#define LOCK(x) pthread_mutex_lock(&(x))
-#define UNLOCK(x) pthread_mutex_unlock(&(x))
-#else
-#define LOCK_T HANDLE
-#define LOCK_INIT(x) do { x = CreateMutex(NULL, FALSE, NULL); } while (0)
-#define LOCK_DESTROY(x) CloseHandle(x)
-#define LOCK(x) WaitForSingleObject(x, INFINITE)
-#define UNLOCK(x) ReleaseMutex(x)
-#endif
-
-#endif
-#else
-#define LOCK_T          int
-#define LOCK_INIT(x)
-#define LOCK_DESTROY(x)
-#define LOCK(x)
-#define UNLOCK(x)
-#endif
-
-#undef TB_SOFTWARE_POP_COUNT
-
-#if defined(TB_CUSTOM_POP_COUNT)
-#define popcount(x) TB_CUSTOM_POP_COUNT(x)
-#elif defined(TB_NO_HW_POP_COUNT)
-#define TB_SOFTWARE_POP_COUNT
-#elif defined (__GNUC__) && defined(__x86_64__) && defined(__SSE4_2__)
-#include <popcntintrin.h>
-#define popcount(x)             (int)_mm_popcnt_u64((x))
-#elif defined(_MSC_VER) && (_MSC_VER >= 1500) && defined(_M_AMD64)
-#include <nmmintrin.h>
-#define popcount(x)             (int)_mm_popcnt_u64((x))
-#else
-
-#if defined (__has_builtin)
-#if __has_builtin(__builtin_popcountll)
-#define popcount(x) __builtin_popcountll((x))
-#else
-#define TB_SOFTWARE_POP_COUNT
-#endif
-#else
-#define TB_SOFTWARE_POP_COUNT
-#endif
-#endif
-
-#ifdef TB_SOFTWARE_POP_COUNT
-
-static inline unsigned tb_software_popcount(uint64_t x)
-{
-    x = x - ((x >> 1) & 0x5555555555555555ull);
-    x = (x & 0x3333333333333333ull) + ((x >> 2) & 0x3333333333333333ull);
-    x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0full;
-    return (x * 0x0101010101010101ull) >> 56;
-}
-#define popcount(x) tb_software_popcount(x)
-#endif
-
-#ifdef TB_CUSTOM_LSB
-#define lsb(b) TB_CUSTOM_LSB(b)
-#else
-#if defined(__GNUC__)
-static inline unsigned lsb(uint64_t b) {
-    assert(b != 0);
-    return __builtin_ffsll(b)-1;
-}
-#elif defined(_MSC_VER)
-static inline unsigned lsb(uint64_t b) {
-    assert(b != 0);
-    DWORD index;
-#ifdef _WIN64
-    _BitScanForward64(&index,b);
-    return (unsigned)index;
-#else
-    if (b & 0xffffffffULL) {
-      _BitScanForward(&index,(unsigned long)(b & 0xffffffffULL));
-      return (unsigned)index;
-    }
-    else {
-      _BitScanForward(&index,(unsigned long)(b >> 32));
-      return 32 + (unsigned)index;
-    }
-#endif
-}
-#else
-
-static uint32_t get_bit32(uint64_t x) {
-  return (uint32_t)(((int32_t)(x))&-((int32_t)(x)));
-}
-static const unsigned MAGIC32 = 0xe89b2be;
-static const uint32_t MagicTable32[32] = {31,0,9,1,10,20,13,2,7,11,21,23,17,14,3,25,30,8,19,12,6,22,16,24,29,18,5,15,28,4,27,26};
-static unsigned lsb(uint64_t b) {
-  if (b & 0xffffffffULL)
-    return MagicTable32[(get_bit32(b & 0xffffffffULL)*MAGIC32)>>27];
-  else
-    return MagicTable32[(get_bit32(b >> 32)*MAGIC32)>>27]+32;
-}
-#endif
-#endif
-
-#define max(a,b) a > b ? a : b
-#define min(a,b) a < b ? a : b
-
-#include "stdendian.h"
-
-#if _BYTE_ORDER == _BIG_ENDIAN
-
-static uint32_t from_le_u32(uint32_t input) {
-  return bswap32(input);
-}
-
-static uint16_t from_le_u16(uint16_t input) {
-  return bswap16(input);
-}
-
-static uint64_t from_be_u64(uint64_t x) {
-  return x;
-}
-
-static uint32_t from_be_u32(uint32_t x) {
-  return x;
-}
-
-#else
-
-static uint32_t from_le_u32(uint32_t x) {
-  return x;
-}
-
-static uint16_t from_le_u16(uint16_t x) {
-  return x;
-}
-
-static uint64_t from_be_u64(uint64_t input) {
-  return bswap64(input);
-}
-
-static uint32_t from_be_u32(uint32_t input) {
-  return bswap32(input);
-}
-
-#endif
 
 inline static uint32_t read_le_u32(const void *p)
 {
   uint32_t value;
   memcpy(&value, p, sizeof(value));
-  return from_le_u32(value);
+  return value;
 }
 
 inline static uint16_t read_le_u16(const void *p)
 {
   uint16_t value;
   memcpy(&value, p, sizeof(value));
-  return from_le_u16(value);
+  return value;
 }
 
 static size_t file_size(FD fd) {
@@ -242,10 +71,8 @@ static size_t file_size(FD fd) {
 #endif
 }
 
-#ifndef TB_NO_THREADS
-static LOCK_T tbMutex;
-#endif
-static int initialized = 0;
+static mutex tbMutex;
+static bool initialized = false;
 static int numPaths = 0;
 static char *pathString = NULL;
 static char **paths = NULL;
@@ -270,17 +97,8 @@ static FD open_tb(const char *str, const char *suffix)
 #ifndef _WIN32
     fd = open(file, O_RDONLY);
 #else
-#ifdef _UNICODE
-    wchar_t ucode_name[4096];
-    size_t len;
-    mbstowcs_s(&len, ucode_name, 4096, file, _TRUNCATE);
-
-    fd = CreateFile(ucode_name, GENERIC_READ, FILE_SHARE_READ, NULL,
+    fd = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ, NULL,
 			  OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
-#else
-    fd = CreateFile(file, GENERIC_READ, FILE_SHARE_READ, NULL,
-			  OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
-#endif
 #endif
     free(file);
     if (fd != FD_ERR) {
@@ -302,72 +120,39 @@ static void close_tb(FD fd)
 static void *map_file(FD fd, map_t *mapping)
 {
 #ifndef _WIN32
-  struct stat statbuf;
-  if (fstat(fd, &statbuf)) {
-    perror("fstat");
-    close_tb(fd);
-    return NULL;
-  }
-  *mapping = statbuf.st_size;
-  void *data = mmap(NULL, statbuf.st_size, PROT_READ,
-			      MAP_SHARED, fd, 0);
-  if (data == MAP_FAILED) {
-    perror("mmap");
-    return NULL;
-  }
-#ifdef POSIX_MADV_RANDOM
-
-  posix_madvise(data, statbuf.st_size, POSIX_MADV_RANDOM);
-#endif
+  *mapping = file_size(fd);
+  void *data = mmap(NULL, *mapping, PROT_READ, MAP_SHARED, fd, 0);
+  if (data == MAP_FAILED)
+    exit(EXIT_FAILURE);
+  posix_madvise(data, *mapping, POSIX_MADV_RANDOM);
 #else
-  DWORD size_low, size_high;
-  size_low = GetFileSize(fd, &size_high);
-  HANDLE map = CreateFileMapping(fd, NULL, PAGE_READONLY, size_high, size_low,
-				  NULL);
-  if (map == NULL) {
-    perror("mmap");
-    return NULL;
-  }
-  *mapping = (map_t)map;
-  void *data = (void *)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
-  if (data == NULL) {
-    perror("mmap");
-  }
+  *mapping = CreateFileMapping(fd, NULL, PAGE_READONLY, 0, 0, NULL);
+  if (*mapping == NULL)
+    exit(EXIT_FAILURE);
+  void *data = MapViewOfFile(*mapping, FILE_MAP_READ, 0, 0, 0);
+  if (data == NULL)
+    exit(EXIT_FAILURE);
 #endif
   return data;
 }
 
-#ifndef _WIN32
-static void unmap_file(void *data, map_t size)
-{
-  if (!data) return;
-  if (munmap(data, size) != 0) {
-      perror("munmap");
-  }
-}
-#else
 static void unmap_file(void *data, map_t mapping)
 {
-  if (!data) return;
-  if (!UnmapViewOfFile(data)) {
-	  perror("munmap");
-  }
-  if (!CloseHandle((HANDLE)mapping)) {
-	  perror("munmap");
-  }
-}
+#ifndef _WIN32
+  if (munmap(data, mapping))
+    exit(EXIT_FAILURE);
+#else
+  if (!UnmapViewOfFile(data) || !CloseHandle(mapping))
+    exit(EXIT_FAILURE);
 #endif
+}
 
-#define poplsb(x)               ((x) & ((x) - 1))
-
-int TB_MaxCardinality = 0, TB_MaxCardinalityDTM = 0;
 unsigned TB_LARGEST = 0;
 
-static const char *tbSuffix[] = { ".rtbw", ".rtbm", ".rtbz" };
-static uint32_t tbMagic[] = { 0x5d23e871, 0x88ac504b, 0xa50c66d7 };
+static const char *tbSuffix[] = { ".rtbw", ".rtbz" };
+static uint32_t tbMagic[] = { 0x5d23e871, 0xa50c66d7 };
 
-enum { WDL, DTM, DTZ };
-enum { PIECE_ENC, FILE_ENC, RANK_ENC };
+enum { WDL, DTZ };
 
 #include "tbchess.cpp"
 
@@ -394,27 +179,20 @@ struct EncInfo {
 
 struct BaseEntry {
   uint64_t key;
-  uint8_t *data[3];
-  map_t mapping[3];
-#ifdef __cplusplus
-  atomic<bool> ready[3];
-#else
-  atomic_bool ready[3];
-#endif
+  uint8_t *data[2];
+  map_t mapping[2];
+  atomic<bool> ready[2];
   uint8_t num;
-  bool symmetric, hasPawns, hasDtm, hasDtz;
+  bool symmetric, hasPawns, hasDtz;
   union {
     bool kk_enc;
     uint8_t pawns[2];
   };
-  bool dtmLossOnly;
 };
 
 struct PieceEntry {
   struct BaseEntry be;
-  struct EncInfo ei[5];
-  uint16_t *dtmMap;
-  uint16_t dtmMapIdx[2][2];
+  struct EncInfo ei[3];
   void *dtzMap;
   uint16_t dtzMapIdx[4];
   uint8_t dtzFlags;
@@ -422,13 +200,10 @@ struct PieceEntry {
 
 struct PawnEntry {
   struct BaseEntry be;
-  struct EncInfo ei[24];
-  uint16_t *dtmMap;
-  uint16_t dtmMapIdx[6][2][2];
+  struct EncInfo ei[12];
   void *dtzMap;
   uint16_t dtzMapIdx[4][4];
   uint8_t dtzFlags[4];
-  bool dtmSwitched;
 };
 
 struct TbHashEntry {
@@ -437,7 +212,6 @@ struct TbHashEntry {
 };
 
 static int tbNumPiece, tbNumPawn;
-static int numWdl, numDtm, numDtz;
 
 static struct PieceEntry *pieceEntry;
 static struct PawnEntry *pawnEntry;
@@ -446,12 +220,10 @@ static struct TbHashEntry tbHash[1 << TB_HASHBITS];
 static void init_indices(void);
 
 static int probe_wdl(Pos *pos, int *success);
-static int probe_dtz(Pos *pos, int *success);
 static int root_probe_wdl(const Pos *pos, bool useRule50, struct TbRootMoves *rm);
-static int root_probe_dtz(const Pos *pos, bool hasRepeated, bool useRule50, struct TbRootMoves *rm);
-static uint16_t probe_root(Pos *pos, int *score, unsigned *results);
+static int root_probe_dtz(const Pos *pos, bool hasRepeated, struct TbRootMoves *rm);
 
-unsigned tb_probe_wdl_impl(
+unsigned tb_probe_wdl(
     uint64_t white,
     uint64_t black,
     uint64_t kings,
@@ -463,83 +235,13 @@ unsigned tb_probe_wdl_impl(
     unsigned ep,
     bool turn)
 {
-    Pos pos =
-    {
-        white,
-        black,
-        kings,
-        queens,
-        rooks,
-        bishops,
-        knights,
-        pawns,
-        0,
-        (uint8_t)ep,
-        turn
-    };
+    Pos pos = { white, black, kings, queens, rooks, bishops, knights, pawns,
+                0, (uint8_t)ep, turn };
     int success;
     int v = probe_wdl(&pos, &success);
     if (success == 0)
         return TB_RESULT_FAILED;
     return (unsigned)(v + 2);
-}
-
-static unsigned dtz_to_wdl(int cnt50, int dtz)
-{
-    int wdl = 0;
-    if (dtz > 0)
-        wdl = (dtz + cnt50 <= 100? 2: 1);
-    else if (dtz < 0)
-        wdl = (-dtz + cnt50 <= 100? -2: -1);
-    return wdl + 2;
-}
-
-unsigned tb_probe_root_impl(
-    uint64_t white,
-    uint64_t black,
-    uint64_t kings,
-    uint64_t queens,
-    uint64_t rooks,
-    uint64_t bishops,
-    uint64_t knights,
-    uint64_t pawns,
-    unsigned rule50,
-    unsigned ep,
-    bool turn,
-    unsigned *results)
-{
-    Pos pos =
-    {
-        white,
-        black,
-        kings,
-        queens,
-        rooks,
-        bishops,
-        knights,
-        pawns,
-        (uint8_t)rule50,
-        (uint8_t)ep,
-        turn
-    };
-    int dtz;
-    if (!is_valid(&pos))
-        return TB_RESULT_FAILED;
-    TbMove move = probe_root(&pos, &dtz, results);
-    if (move == 0)
-        return TB_RESULT_FAILED;
-    if (move == MOVE_CHECKMATE)
-        return TB_RESULT_CHECKMATE;
-    if (move == MOVE_STALEMATE)
-        return TB_RESULT_STALEMATE;
-    unsigned res = 0;
-    res = TB_SET_WDL(res, dtz_to_wdl(rule50, dtz));
-    res = TB_SET_DTZ(res, (dtz < 0? -dtz: dtz));
-    res = TB_SET_FROM(res, move_from(move));
-    res = TB_SET_TO(res, move_to(move));
-    res = TB_SET_PROMOTES(res, move_promotes(move));
-    res = TB_SET_EP(res, is_en_passant(&pos, move));
-    return res;
 }
 
 int tb_probe_root_dtz(
@@ -552,28 +254,14 @@ int tb_probe_root_dtz(
     uint64_t knights,
     uint64_t pawns,
     unsigned rule50,
-    unsigned castling,
     unsigned ep,
-    bool     turn,
-    bool     hasRepeated,
-    bool     useRule50,
-    struct TbRootMoves *results) {
-    Pos pos =
-    {
-        white,
-        black,
-        kings,
-        queens,
-        rooks,
-        bishops,
-        knights,
-        pawns,
-        (uint8_t)rule50,
-        (uint8_t)ep,
-        turn
-    };
-    if (castling != 0) return 0;
-    return root_probe_dtz(&pos, hasRepeated, useRule50, results);
+    bool turn,
+    bool hasRepeated,
+    struct TbRootMoves *results)
+{
+    Pos pos = { white, black, kings, queens, rooks, bishops, knights, pawns,
+                (uint8_t)rule50, (uint8_t)ep, turn };
+    return root_probe_dtz(&pos, hasRepeated, results);
 }
 
 int tb_probe_root_wdl(
@@ -586,26 +274,13 @@ int tb_probe_root_wdl(
     uint64_t knights,
     uint64_t pawns,
     unsigned rule50,
-    unsigned castling,
     unsigned ep,
-    bool     turn,
-    bool     useRule50,
-    struct TbRootMoves *results) {
-    Pos pos =
-    {
-        white,
-        black,
-        kings,
-        queens,
-        rooks,
-        bishops,
-        knights,
-        pawns,
-        (uint8_t)rule50,
-        (uint8_t)ep,
-        turn
-    };
-    if (castling != 0) return 0;
+    bool turn,
+    bool useRule50,
+    struct TbRootMoves *results)
+{
+    Pos pos = { white, black, kings, queens, rooks, bishops, knights, pawns,
+                (uint8_t)rule50, (uint8_t)ep, turn };
     return root_probe_wdl(&pos, useRule50, results);
 }
 
@@ -643,9 +318,6 @@ static void *map_tb(const char *name, const char *suffix, map_t *mapping)
     return NULL;
 
   void *data = map_file(fd, mapping);
-  if (data == NULL)
-    exit(EXIT_FAILURE);
-
   close_tb(fd);
 
   return data;
@@ -700,19 +372,12 @@ static void init_tb(char *str)
   for (int i = 0; i < 16; i++)
     be->num += pcs[i];
 
-  numWdl++;
-  numDtm += be->hasDtm = check_tb_file(str, tbSuffix[DTM]);
-  numDtz += be->hasDtz = check_tb_file(str, tbSuffix[DTZ]);
+  be->hasDtz = check_tb_file(str, tbSuffix[DTZ]);
 
-  if (be->num > TB_MaxCardinality) {
-    TB_MaxCardinality = be->num;
-  }
-  if (be->hasDtm)
-    if (be->num > TB_MaxCardinalityDTM) {
-      TB_MaxCardinalityDTM = be->num;
-    }
+  if (be->num > TB_LARGEST)
+    TB_LARGEST = be->num;
 
-  for (int type = 0; type < 3; type++)
+  for (int type = 0; type < 2; type++)
     be->ready[type] = false;
 
   if (!be->hasPawns) {
@@ -735,24 +400,24 @@ static void init_tb(char *str)
 #define PIECE(x) ((struct PieceEntry *)(x))
 #define PAWN(x) ((struct PawnEntry *)(x))
 
-int num_tables(struct BaseEntry *be, const int type)
+static int num_tables(struct BaseEntry *be)
 {
-  return be->hasPawns ? type == DTM ? 6 : 4 : 1;
+  return be->hasPawns ? 4 : 1;
 }
 
-struct EncInfo *first_ei(struct BaseEntry *be, const int type)
+static struct EncInfo *first_ei(struct BaseEntry *be, const int type)
 {
   return  be->hasPawns
-        ? &PAWN(be)->ei[type == WDL ? 0 : type == DTM ? 8 : 20]
-        : &PIECE(be)->ei[type == WDL ? 0 : type == DTM ? 2 : 4];
+        ? &PAWN(be)->ei[type == WDL ? 0 : 8]
+        : &PIECE(be)->ei[type == WDL ? 0 : 2];
 }
 
 static void free_tb_entry(struct BaseEntry *be)
 {
-  for (int type = 0; type < 3; type++) {
+  for (int type = 0; type < 2; type++) {
     if (atomic_load_explicit(&be->ready[type], memory_order_relaxed)) {
       unmap_file((void*)(be->data[type]), be->mapping[type]);
-      int num = num_tables(be, type);
+      int num = num_tables(be);
       struct EncInfo *ei = first_ei(be, type);
       for (int t = 0; t < num; t++) {
         free(ei[t].precomp);
@@ -764,7 +429,25 @@ static void free_tb_entry(struct BaseEntry *be)
   }
 }
 
-bool tb_init(const char *path)
+void tb_free(void)
+{
+  if (!pathString)
+    return;
+
+  for (int i = 0; i < tbNumPiece; i++)
+    free_tb_entry((struct BaseEntry *)&pieceEntry[i]);
+  for (int i = 0; i < tbNumPawn; i++)
+    free_tb_entry((struct BaseEntry *)&pawnEntry[i]);
+
+  free(pieceEntry);
+  free(pawnEntry);
+  free(paths);
+  free(pathString);
+  pathString = NULL;
+  TB_LARGEST = 0;
+}
+
+void tb_init(const char *path)
 {
   if (!initialized) {
     init_indices();
@@ -773,33 +456,13 @@ bool tb_init(const char *path)
     bishop_attacks_init();
     rook_attacks_init();
     pawn_attacks_init();
-    initialized = 1;
+    initialized = true;
   }
 
-  if (pathString) {
-    free(pathString);
-    free(paths);
+  tb_free();
 
-    for (int i = 0; i < tbNumPiece; i++)
-      free_tb_entry((struct BaseEntry *)&pieceEntry[i]);
-    for (int i = 0; i < tbNumPawn; i++)
-      free_tb_entry((struct BaseEntry *)&pawnEntry[i]);
-
-    LOCK_DESTROY(tbMutex);
-
-    pathString = NULL;
-    numWdl = numDtm = numDtz = 0;
-  }
-
-  TB_LARGEST = 0;
-
-  const char *p = path;
-  if (strlen(p) == 0 || !strcmp(p, "<empty>")) {
-    return true;
-  }
-
-  pathString = (char*)malloc(strlen(p) + 1);
-  strcpy(pathString, p);
+  pathString = (char*)malloc(strlen(path) + 1);
+  strcpy(pathString, path);
   numPaths = 0;
   for (int i = 0;; i++) {
     if (pathString[i] != SEP_CHAR)
@@ -816,17 +479,12 @@ bool tb_init(const char *path)
     while (pathString[j]) j++;
   }
 
-  LOCK_INIT(tbMutex);
-
   tbNumPiece = tbNumPawn = 0;
-  TB_MaxCardinality = TB_MaxCardinalityDTM = 0;
 
-  if (!pieceEntry) {
-    pieceEntry = (struct PieceEntry*)malloc(TB_MAX_PIECE * sizeof(*pieceEntry));
-    pawnEntry = (struct PawnEntry*)malloc(TB_MAX_PAWN * sizeof(*pawnEntry));
-    if (!pieceEntry || !pawnEntry)
-      exit(EXIT_FAILURE);
-  }
+  pieceEntry = (struct PieceEntry*)malloc(TB_MAX_PIECE * sizeof(*pieceEntry));
+  pawnEntry = (struct PawnEntry*)malloc(TB_MAX_PAWN * sizeof(*pawnEntry));
+  if (!pieceEntry || !pawnEntry)
+    exit(EXIT_FAILURE);
 
   for (int i = 0; i < (1 << TB_HASHBITS); i++) {
     tbHash[i].key = 0;
@@ -867,9 +525,6 @@ bool tb_init(const char *path)
         init_tb(str);
       }
 
-  if (sizeof(size_t) < 8 || TB_PIECES < 6)
-    goto finished;
-
   for (i = 0; i < 5; i++)
     for (j = i; j < 5; j++)
       for (k = i; k < 5; k++)
@@ -893,9 +548,6 @@ bool tb_init(const char *path)
           snprintf(str, 16, "K%c%c%c%cvK", pchr(i), pchr(j), pchr(k), pchr(l));
           init_tb(str);
         }
-
-  if (TB_PIECES < 7)
-    goto finished;
 
   for (i = 0; i < 5; i++)
     for (j = i; j < 5; j++)
@@ -923,21 +575,6 @@ bool tb_init(const char *path)
             snprintf(str, 16, "K%c%c%cvK%c%c", pchr(i), pchr(j), pchr(k), pchr(l), pchr(m));
             init_tb(str);
           }
-
-finished:
-
-  TB_LARGEST = (unsigned)TB_MaxCardinality;
-  if ((unsigned)TB_MaxCardinalityDTM > TB_LARGEST) {
-    TB_LARGEST = TB_MaxCardinalityDTM;
-  }
-  return true;
-}
-
-void tb_free(void)
-{
-  tb_init("");
-  free(pieceEntry);
-  free(pawnEntry);
 }
 
 static const int8_t OffDiag[] = {
@@ -995,42 +632,26 @@ static const uint8_t Diag[] = {
   15,  0,  0,  0,  0,  0,  0,  7
 };
 
-static const uint8_t Flap[2][64] = {
-  {  0,  0,  0,  0,  0,  0,  0,  0,
+static const uint8_t Flap[64] = {
+     0,  0,  0,  0,  0,  0,  0,  0,
      0,  6, 12, 18, 18, 12,  6,  0,
      1,  7, 13, 19, 19, 13,  7,  1,
      2,  8, 14, 20, 20, 14,  8,  2,
      3,  9, 15, 21, 21, 15,  9,  3,
      4, 10, 16, 22, 22, 16, 10,  4,
      5, 11, 17, 23, 23, 17, 11,  5,
-     0,  0,  0,  0,  0,  0,  0,  0  },
-  {  0,  0,  0,  0,  0,  0,  0,  0,
-     0,  1,  2,  3,  3,  2,  1,  0,
-     4,  5,  6,  7,  7,  6,  5,  4,
-     8,  9, 10, 11, 11, 10,  9,  8,
-    12, 13, 14, 15, 15, 14, 13, 12,
-    16, 17, 18, 19, 19, 18, 17, 16,
-    20, 21, 22, 23, 23, 22, 21, 20,
-     0,  0,  0,  0,  0,  0,  0,  0  }
+     0,  0,  0,  0,  0,  0,  0,  0
 };
 
-static const uint8_t PawnTwist[2][64] = {
-  {  0,  0,  0,  0,  0,  0,  0,  0,
+static const uint8_t PawnTwist[64] = {
+     0,  0,  0,  0,  0,  0,  0,  0,
     47, 35, 23, 11, 10, 22, 34, 46,
     45, 33, 21,  9,  8, 20, 32, 44,
     43, 31, 19,  7,  6, 18, 30, 42,
     41, 29, 17,  5,  4, 16, 28, 40,
     39, 27, 15,  3,  2, 14, 26, 38,
     37, 25, 13,  1,  0, 12, 24, 36,
-     0,  0,  0,  0,  0,  0,  0,  0 },
-  {  0,  0,  0,  0,  0,  0,  0,  0,
-    47, 45, 43, 41, 40, 42, 44, 46,
-    39, 37, 35, 33, 32, 34, 36, 38,
-    31, 29, 27, 25, 24, 26, 28, 30,
-    23, 21, 19, 17, 16, 18, 20, 22,
-    15, 13, 11,  9,  8, 10, 12, 14,
-     7,  5,  3,  1,  0,  2,  4,  6,
-     0,  0,  0,  0,  0,  0,  0,  0 }
+     0,  0,  0,  0,  0,  0,  0,  0
 };
 
 static const int16_t KKIdx[10][64] = {
@@ -1121,9 +742,8 @@ static const int WdlToMap[5] = { 1, 3, 0, 2, 0 };
 static const uint8_t PAFlags[5] = { 8, 0, 0, 0, 4 };
 
 static size_t Binomial[7][64];
-static size_t PawnIdx[2][6][24];
-static size_t PawnFactorFile[6][4];
-static size_t PawnFactorRank[6][6];
+static size_t PawnIdx[6][24];
+static size_t PawnFactor[6][4];
 
 static void init_indices(void)
 {
@@ -1143,39 +763,26 @@ static void init_indices(void)
   for (i = 0; i < 6; i++) {
     size_t s = 0;
     for (j = 0; j < 24; j++) {
-      PawnIdx[0][i][j] = s;
-      s += Binomial[i][PawnTwist[0][(1 + (j % 6)) * 8 + (j / 6)]];
+      PawnIdx[i][j] = s;
+      s += Binomial[i][PawnTwist[(1 + (j % 6)) * 8 + (j / 6)]];
       if ((j + 1) % 6 == 0) {
-        PawnFactorFile[i][j / 6] = s;
-        s = 0;
-      }
-    }
-  }
-
-  for (i = 0; i < 6; i++) {
-    size_t s = 0;
-    for (j = 0; j < 24; j++) {
-      PawnIdx[1][i][j] = s;
-      s += Binomial[i][PawnTwist[1][(1 + (j / 4)) * 8 + (j % 4)]];
-      if ((j + 1) % 4 == 0) {
-        PawnFactorRank[i][j / 4] = s;
+        PawnFactor[i][j / 6] = s;
         s = 0;
       }
     }
   }
 }
 
-int leading_pawn(int *p, struct BaseEntry *be, const int enc)
+static int leading_pawn(int *p, struct BaseEntry *be)
 {
   for (int i = 1; i < be->pawns[0]; i++)
-    if (Flap[enc-1][p[0]] > Flap[enc-1][p[i]])
+    if (Flap[p[0]] > Flap[p[i]])
       Swap(p[0], p[i]);
 
-  return enc == FILE_ENC ? FileToFile[p[0] & 7] : (p[0] - 8) >> 3;
+  return FileToFile[p[0] & 7];
 }
 
-size_t encode(int *p, struct EncInfo *ei, struct BaseEntry *be,
-    const int enc)
+static size_t encode(int *p, struct EncInfo *ei, struct BaseEntry *be)
 {
   int n = be->num;
   size_t idx;
@@ -1185,7 +792,7 @@ size_t encode(int *p, struct EncInfo *ei, struct BaseEntry *be,
     for (int i = 0; i < n; i++)
       p[i] ^= 0x07;
 
-  if (enc == PIECE_ENC) {
+  if (!be->hasPawns) {
     if (p[0] & 0x20)
       for (int i = 0; i < n; i++)
         p[i] ^= 0x38;
@@ -1219,13 +826,13 @@ size_t encode(int *p, struct EncInfo *ei, struct BaseEntry *be,
   } else {
     for (int i = 1; i < be->pawns[0]; i++)
       for (int j = i + 1; j < be->pawns[0]; j++)
-        if (PawnTwist[enc-1][p[i]] < PawnTwist[enc-1][p[j]])
+        if (PawnTwist[p[i]] < PawnTwist[p[j]])
           Swap(p[i], p[j]);
 
     k = be->pawns[0];
-    idx = PawnIdx[enc-1][k-1][Flap[enc-1][p[0]]];
+    idx = PawnIdx[k-1][Flap[p[0]]];
     for (int i = 1; i < k; i++)
-      idx += Binomial[k-i][PawnTwist[enc-1][p[i]]];
+      idx += Binomial[k-i][PawnTwist[p[i]]];
     idx *= ei->factor[0];
 
     if (be->pawns[1]) {
@@ -1266,21 +873,6 @@ size_t encode(int *p, struct EncInfo *ei, struct BaseEntry *be,
   return idx;
 }
 
-static size_t encode_piece(int *p, struct EncInfo *ei, struct BaseEntry *be)
-{
-  return encode(p, ei, be, PIECE_ENC);
-}
-
-static size_t encode_pawn_f(int *p, struct EncInfo *ei, struct BaseEntry *be)
-{
-  return encode(p, ei, be, FILE_ENC);
-}
-
-static size_t encode_pawn_r(int *p, struct EncInfo *ei, struct BaseEntry *be)
-{
-  return encode(p, ei, be, RANK_ENC);
-}
-
 static size_t subfactor(size_t k, size_t n)
 {
   size_t f = n;
@@ -1294,9 +886,9 @@ static size_t subfactor(size_t k, size_t n)
 }
 
 static size_t init_enc_info(struct EncInfo *ei, struct BaseEntry *be,
-    uint8_t *tb, int shift, int t, const int enc)
+    uint8_t *tb, int shift, int t)
 {
-  bool morePawns = enc != PIECE_ENC && be->pawns[1] > 0;
+  bool morePawns = be->hasPawns && be->pawns[1] > 0;
 
   for (int i = 0; i < be->num; i++) {
     ei->pieces[i] = (tb[i + 1 + morePawns] >> shift) & 0x0f;
@@ -1306,7 +898,7 @@ static size_t init_enc_info(struct EncInfo *ei, struct BaseEntry *be,
   int order = (tb[0] >> shift) & 0x0f;
   int order2 = morePawns ? (tb[1] >> shift) & 0x0f : 0x0f;
 
-  int k = ei->norm[0] =  enc != PIECE_ENC ? be->pawns[0]
+  int k = ei->norm[0] =  be->hasPawns ? be->pawns[0]
                        : be->kk_enc ? 2 : 3;
 
   if (morePawns) {
@@ -1324,8 +916,7 @@ static size_t init_enc_info(struct EncInfo *ei, struct BaseEntry *be,
   for (int i = 0; k < be->num || i == order || i == order2; i++) {
     if (i == order) {
       ei->factor[0] = f;
-      f *=  enc == FILE_ENC ? PawnFactorFile[ei->norm[0] - 1][t]
-          : enc == RANK_ENC ? PawnFactorRank[ei->norm[0] - 1][t]
+      f *=  be->hasPawns ? PawnFactor[ei->norm[0] - 1][t]
           : be->kk_enc ? 462 : 31332;
     } else if (i == order2) {
       ei->factor[ei->norm[0]] = f;
@@ -1405,13 +996,8 @@ static struct PairsData *setup_pairs(uint8_t **ptr, size_t tb_size,
   d->base[h - 1] = 0;
   for (int i = h - 2; i >= 0; i--)
     d->base[i] = (d->base[i + 1] + read_le_u16((uint8_t *)(d->offset + i)) - read_le_u16((uint8_t *)(d->offset + i + 1))) / 2;
-#ifdef DECOMP64
   for (int i = 0; i < h; i++)
     d->base[i] <<= 64 - (minLen + i);
-#else
-  for (int i = 0; i < h; i++)
-    d->base[i] <<= 32 - (minLen + i);
-#endif
   d->offset -= d->minLen;
 
   return d;
@@ -1428,25 +1014,22 @@ static bool init_table(struct BaseEntry *be, const char *str, int type)
   be->data[type] = data;
 
   bool split = type != DTZ && (data[4] & 0x01);
-  if (type == DTM)
-    be->dtmLossOnly = data[4] & 0x04;
 
   data += 5;
 
-  size_t tb_size[6][2];
-  int num = num_tables(be, type);
+  size_t tb_size[4][2];
+  int num = num_tables(be);
   struct EncInfo *ei = first_ei(be, type);
-  int enc = !be->hasPawns ? PIECE_ENC : type != DTM ? FILE_ENC : RANK_ENC;
 
   for (int t = 0; t < num; t++) {
-    tb_size[t][0] = init_enc_info(&ei[t], be, data, 0, t, enc);
+    tb_size[t][0] = init_enc_info(&ei[t], be, data, 0, t);
     if (split)
-      tb_size[t][1] = init_enc_info(&ei[num + t], be, data, 4, t, enc);
+      tb_size[t][1] = init_enc_info(&ei[num + t], be, data, 4, t);
     data += be->num + 1 + (be->hasPawns && be->pawns[1]);
   }
   data += (uintptr_t)data & 1;
 
-  size_t size[6][2][3];
+  size_t size[4][2][3];
   for (int t = 0; t < num; t++) {
     uint8_t flags;
     ei[t].precomp = setup_pairs(&data, tb_size[t][0], size[t][0], &flags, type);
@@ -1460,25 +1043,6 @@ static bool init_table(struct BaseEntry *be, const char *str, int type)
       ei[num + t].precomp = setup_pairs(&data, tb_size[t][1], size[t][1], &flags, type);
     else if (type != DTZ)
       ei[num + t].precomp = NULL;
-  }
-
-  if (type == DTM && !be->dtmLossOnly) {
-    uint16_t *map = (uint16_t *)data;
-    *(be->hasPawns ? &PAWN(be)->dtmMap : &PIECE(be)->dtmMap) = map;
-    uint16_t (*mapIdx)[2][2] = be->hasPawns ? &PAWN(be)->dtmMapIdx[0]
-                                             : &PIECE(be)->dtmMapIdx;
-    for (int t = 0; t < num; t++) {
-      for (int i = 0; i < 2; i++) {
-        mapIdx[t][0][i] = (uint16_t)(data + 1 - (uint8_t*)map);
-        data += 2 + 2 * read_le_u16(data);
-      }
-      if (split) {
-        for (int i = 0; i < 2; i++) {
-          mapIdx[t][1][i] = (uint16_t)(data + 1 - (uint8_t*)map);
-          data += 2 + 2 * read_le_u16(data);
-        }
-      }
-    }
   }
 
   if (type == DTZ) {
@@ -1536,10 +1100,6 @@ static bool init_table(struct BaseEntry *be, const char *str, int type)
     }
   }
 
-  if (type == DTM && be->hasPawns)
-    PAWN(be)->dtmSwitched =
-      calc_key_from_pieces(ei[0].pieces, be->num) != be->key;
-
   return true;
 }
 
@@ -1550,9 +1110,7 @@ static uint8_t *decompress_pairs(struct PairsData *d, size_t idx)
 
   uint32_t mainIdx = (uint32_t)(idx >> d->idxBits);
   int litIdx = (idx & (((size_t)1 << d->idxBits) - 1)) - ((size_t)1 << (d->idxBits - 1));
-  uint32_t block;
-  memcpy(&block, d->indexTable + 6 * mainIdx, sizeof(block));
-  block = from_le_u32(block);
+  uint32_t block = read_le_u32(d->indexTable + 6 * mainIdx);
 
   litIdx += read_le_u16(d->indexTable + 6 * mainIdx + 4);
 
@@ -1571,17 +1129,16 @@ static uint8_t *decompress_pairs(struct PairsData *d, size_t idx)
   uint8_t *symLen = d->symLen;
   uint32_t sym, bitCnt;
 
-#ifdef DECOMP64
   uint64_t code;
   memcpy(&code, ptr, sizeof(code));
-  code = from_be_u64(code);
+  code = __builtin_bswap64(code);
 
   ptr += 2;
   bitCnt = 0;
   for (;;) {
     int l = m;
     while (code < base[l]) l++;
-    sym = from_le_u16(offset[l]);
+    sym = offset[l];
     sym += (uint32_t)((code - base[l]) >> (64 - l));
     if (litIdx < (int)symLen[sym] + 1) break;
     litIdx -= (int)symLen[sym] + 1;
@@ -1589,36 +1146,10 @@ static uint8_t *decompress_pairs(struct PairsData *d, size_t idx)
     bitCnt += l;
     if (bitCnt >= 32) {
       bitCnt -= 32;
-      uint32_t tmp = from_be_u32(*ptr++);
+      uint32_t tmp = __builtin_bswap32(*ptr++);
       code |= (uint64_t)tmp << bitCnt;
     }
   }
-#else
-  uint32_t next = 0;
-  uint32_t data = *ptr++;
-  uint32_t code = from_be_u32(data);
-  bitCnt = 0;
-  for (;;) {
-    int l = m;
-    while (code < base[l]) l++;
-    sym = offset[l] + ((code - base[l]) >> (32 - l));
-    if (litIdx < (int)symLen[sym] + 1) break;
-    litIdx -= (int)symLen[sym] + 1;
-    code <<= l;
-    if (bitCnt < l) {
-      if (bitCnt) {
-	code |= (next >> (32 - l));
-	l -= bitCnt;
-      }
-      data = *ptr++;
-      next = from_be_u32(data);
-      bitCnt = 32;
-    }
-    code |= (next >> (32 - l));
-    next <<= l;
-    bitCnt -= l;
-  }
-#endif
   uint8_t *symPat = d->symPat;
   while (symLen[sym] != 0) {
     uint8_t *w = symPat + (3 * sym);
@@ -1649,10 +1180,9 @@ inline static int fill_squares(const Pos *pos, uint8_t *pc, bool flip, int mirro
   return i;
 }
 
-int probe_table(const Pos *pos, int s, int *success, const int type)
+static int probe_table(const Pos *pos, int s, int *success, const int type)
 {
-
-  uint64_t key = calc_key(pos,false);
+  uint64_t key = calc_key(pos);
 
   if (type == WDL && key == 0ULL)
     return 0;
@@ -1666,35 +1196,29 @@ int probe_table(const Pos *pos, int s, int *success, const int type)
   }
 
   struct BaseEntry *be = tbHash[hashIdx].ptr;
-  if ((type == DTM && !be->hasDtm) || (type == DTZ && !be->hasDtz)) {
+  if (type == DTZ && !be->hasDtz) {
     *success = 0;
     return 0;
   }
 
   if (!atomic_load_explicit(&be->ready[type], memory_order_acquire)) {
-    LOCK(tbMutex);
+    lock_guard<mutex> lock(tbMutex);
     if (!atomic_load_explicit(&be->ready[type], memory_order_relaxed)) {
       char str[16];
       prt_str(pos, str, be->key != key);
       if (!init_table(be, str, type)) {
         tbHash[hashIdx].ptr = NULL;
         *success = 0;
-        UNLOCK(tbMutex);
         return 0;
       }
       atomic_store_explicit(&be->ready[type], true, memory_order_release);
     }
-    UNLOCK(tbMutex);
   }
 
   bool bside, flip;
   if (!be->symmetric) {
     flip = key != be->key;
     bside = (pos->turn == WHITE) == flip;
-    if (type == DTM && be->hasPawns && PAWN(be)->dtmSwitched) {
-      flip = !flip;
-      bside = !bside;
-    }
   } else {
     flip = pos->turn != WHITE;
     bside = false;
@@ -1702,7 +1226,6 @@ int probe_table(const Pos *pos, int s, int *success, const int type)
 
   struct EncInfo *ei = first_ei(be, type);
   int p[TB_PIECES];
-  size_t idx;
   int t = 0;
   uint8_t flags = 0;
 
@@ -1717,10 +1240,9 @@ int probe_table(const Pos *pos, int s, int *success, const int type)
     ei = type != DTZ ? &ei[bside] : ei;
     for (int i = 0; i < be->num;)
       i = fill_squares(pos, ei->pieces, flip, 0, p, i);
-    idx = encode_piece(p, ei, be);
   } else {
     int i = fill_squares(pos, ei->pieces, flip, flip ? 0x38 : 0, p, 0);
-    t = leading_pawn(p, be, type != DTM ? FILE_ENC : RANK_ENC);
+    t = leading_pawn(p, be);
     if (type == DTZ) {
       flags = PAWN(be)->dtzFlags[t];
       if ((flags & 1) != bside && !be->symmetric) {
@@ -1728,40 +1250,31 @@ int probe_table(const Pos *pos, int s, int *success, const int type)
         return 0;
       }
     }
-    ei =  type == WDL ? &ei[t + 4 * bside]
-        : type == DTM ? &ei[t + 6 * bside] : &ei[t];
+    ei = type == WDL ? &ei[t + 4 * bside] : &ei[t];
     while (i < be->num)
       i = fill_squares(pos, ei->pieces, flip, flip ? 0x38 : 0, p, i);
-    idx = type != DTM ? encode_pawn_f(p, ei, be) : encode_pawn_r(p, ei, be);
   }
 
-  uint8_t *w = decompress_pairs(ei->precomp, idx);
+  uint8_t *w = decompress_pairs(ei->precomp, encode(p, ei, be));
 
   if (type == WDL)
     return (int)w[0] - 2;
 
   int v = w[0] + ((w[1] & 0x0f) << 8);
 
-  if (type == DTM) {
-    if (!be->dtmLossOnly)
-      v = (int)from_le_u16(be->hasPawns
-                       ? PAWN(be)->dtmMap[PAWN(be)->dtmMapIdx[t][bside][s] + v]
-                        : PIECE(be)->dtmMap[PIECE(be)->dtmMapIdx[bside][s] + v]);
-  } else {
-    if (flags & 2) {
-      int m = WdlToMap[s + 2];
-      if (!(flags & 16))
-        v =  be->hasPawns
-           ? ((uint8_t *)PAWN(be)->dtzMap)[PAWN(be)->dtzMapIdx[t][m] + v]
-           : ((uint8_t *)PIECE(be)->dtzMap)[PIECE(be)->dtzMapIdx[m] + v];
-      else
-        v = (int)from_le_u16(be->hasPawns
-                         ? ((uint16_t *)PAWN(be)->dtzMap)[PAWN(be)->dtzMapIdx[t][m] + v]
-                          : ((uint16_t *)PIECE(be)->dtzMap)[PIECE(be)->dtzMapIdx[m] + v]);
-    }
-    if (!(flags & PAFlags[s + 2]) || (s & 1))
-      v *= 2;
+  if (flags & 2) {
+    int m = WdlToMap[s + 2];
+    if (!(flags & 16))
+      v =  be->hasPawns
+         ? ((uint8_t *)PAWN(be)->dtzMap)[PAWN(be)->dtzMapIdx[t][m] + v]
+         : ((uint8_t *)PIECE(be)->dtzMap)[PIECE(be)->dtzMapIdx[m] + v];
+    else
+      v =  be->hasPawns
+         ? ((uint16_t *)PAWN(be)->dtzMap)[PAWN(be)->dtzMapIdx[t][m] + v]
+         : ((uint16_t *)PIECE(be)->dtzMap)[PIECE(be)->dtzMapIdx[m] + v];
   }
+  if (!(flags & PAFlags[s + 2]) || (s & 1))
+    v *= 2;
 
   return v;
 }
@@ -1769,11 +1282,6 @@ int probe_table(const Pos *pos, int s, int *success, const int type)
 static int probe_wdl_table(const Pos *pos, int *success)
 {
   return probe_table(pos, 0, success, WDL);
-}
-
-static int probe_dtm_table(const Pos *pos, int won, int *success)
-{
-  return probe_table(pos, won, success, DTM);
 }
 
 static int probe_dtz_table(const Pos *pos, int wdl, int *success)
@@ -1810,7 +1318,7 @@ static int probe_ab(const Pos *pos, int alpha, int beta, int *success)
   return alpha >= v ? alpha : v;
 }
 
-int probe_wdl(Pos *pos, int *success)
+static int probe_wdl(Pos *pos, int *success)
 {
   *success = 1;
 
@@ -1874,83 +1382,9 @@ int probe_wdl(Pos *pos, int *success)
   return v;
 }
 
-static Value probe_dtm_win(const Pos *pos, int *success);
+static const int WdlToDtz[] = { -1, -101, 0, 101, 1 };
 
-static Value probe_dtm_loss(const Pos *pos, int *success)
-{
-  Value v, best = -TB_VALUE_INFINITE, numEp = 0;
-
-  TbMove moves0[TB_MAX_CAPTURES];
-
-  TbMove *end, *m = moves0;
-  end = gen_captures(pos, m);
-
-  Pos pos1;
-  for (; m < end; m++) {
-    TbMove move = *m;
-    if (!is_capture(pos, move) || !legal_move(pos, move))
-      continue;
-    if (is_en_passant(pos, move))
-      numEp++;
-    do_move(&pos1, pos, move);
-    v = -probe_dtm_win(&pos1, success) + 1;
-    if (v > best) {
-      best = v;
-    }
-    if (*success == 0)
-      return 0;
-  }
-
-  if (numEp != 0 && gen_legal(pos, m) == m + numEp)
-    return best;
-
-  v = -TB_VALUE_MATE + 2 * probe_dtm_table(pos, 0, success);
-  return best > v ? best : v;
-}
-
-static Value probe_dtm_win(const Pos *pos, int *success)
-{
-  Value v, best = -TB_VALUE_INFINITE;
-
-  TbMove moves0[TB_MAX_CAPTURES];
-  TbMove *m = moves0;
-  TbMove *end = gen_moves(pos, m);
-
-  Pos pos1;
-  for (; m < end; m++) {
-    TbMove move = *m;
-    if (do_move(&pos1, pos, move)) {
-
-      continue;
-    }
-    if ((pos1.ep > 0  ? probe_wdl(&pos1, success)
-         : probe_ab(&pos1, -1, 0, success)) < 0
-        && *success)
-      v = -probe_dtm_loss(&pos1, success) - 1;
-    else
-      v = -TB_VALUE_INFINITE;
-    if (v > best) {
-      best = v;
-    }
-    if (*success == 0) return 0;
-  }
-
-  return best;
-}
-
-Value TB_probe_dtm(const Pos *pos, int wdl, int *success)
-{
-  assert(wdl != 0);
-
-  *success = 1;
-
-  return wdl > 0 ? probe_dtm_win(pos, success)
-                 : probe_dtm_loss(pos, success);
-}
-
-static int WdlToDtz[] = { -1, -101, 0, 101, 1 };
-
-int probe_dtz(Pos *pos, int *success)
+static int probe_dtz(Pos *pos, int *success)
 {
   int wdl = probe_wdl(pos, success);
   if (*success == 0) return 0;
@@ -2023,13 +1457,11 @@ int probe_dtz(Pos *pos, int *success)
   return best;
 }
 
-static int root_probe_dtz(const Pos *pos, bool hasRepeated, bool useRule50, struct TbRootMoves *rm)
+static int root_probe_dtz(const Pos *pos, bool hasRepeated, struct TbRootMoves *rm)
 {
   int v, success;
 
   int cnt50 = pos->rule50;
-
-  int bound = useRule50 ? 900 : 1;
 
   TbMove rootMoves[TB_MAX_MOVES];
   TbMove * end = gen_legal(pos,rootMoves);
@@ -2058,30 +1490,16 @@ static int root_probe_dtz(const Pos *pos, bool hasRepeated, bool useRule50, stru
 
     if (!success) return 0;
 
-    int r =  v > 0 ? (v + cnt50 <= 99 && !hasRepeated ? 1000 : 1000 - (v + cnt50))
-           : v < 0 ? (-v * 2 + cnt50 < 100 ? -1000 : -1000 + (-v + cnt50))
-           : 0;
-    m->tbRank = r;
-
-    m->tbScore =  r >= bound ? TB_VALUE_MATE - TB_MAX_MATE_PLY - 1
-                : r >  0     ? max( 3, r - 800) * TB_VALUE_PAWN / 200
-                : r == 0     ? TB_VALUE_DRAW
-                : r > -bound ? min(-3, r + 800) * TB_VALUE_PAWN / 200
-                :             -TB_VALUE_MATE + TB_MAX_MATE_PLY + 1;
+    m->tbRank =  v > 0 ? (v + cnt50 <= 99 && !hasRepeated ? 1000 : 1000 - (v + cnt50))
+               : v < 0 ? (-v * 2 + cnt50 < 100 ? -1000 : -1000 + (-v + cnt50))
+               : 0;
   }
   return 1;
 }
 
-int root_probe_wdl(const Pos *pos, bool useRule50, struct TbRootMoves *rm)
+static int root_probe_wdl(const Pos *pos, bool useRule50, struct TbRootMoves *rm)
 {
-  static int WdlToRank[] = { -1000, -899, 0, 899, 1000 };
-  static Value WdlToValue[] = {
-    -TB_VALUE_MATE + TB_MAX_MATE_PLY + 1,
-    TB_VALUE_DRAW - 2,
-    TB_VALUE_DRAW,
-    TB_VALUE_DRAW + 2,
-    TB_VALUE_MATE - TB_MAX_MATE_PLY - 1
-  };
+  static const int WdlToRank[] = { -1000, -899, 0, 899, 1000 };
 
   int v, success;
 
@@ -2098,269 +1516,7 @@ int root_probe_wdl(const Pos *pos, bool useRule50, struct TbRootMoves *rm)
     if (!useRule50)
       v = v > 0 ? 2 : v < 0 ? -2 : 0;
     m->tbRank = WdlToRank[v + 2];
-    m->tbScore = WdlToValue[v + 2];
   }
 
   return 1;
 }
-
-#if defined(__cplusplus) && __cplusplus >= 201703L
-[[maybe_unused]]
-#endif
-int root_probe_dtm(const Pos *pos, struct TbRootMoves *rm)
-{
-  int success;
-  Value tmpScore[TB_MAX_MOVES];
-
-  for (unsigned i = 0; i < rm->size; i++) {
-    Pos pos1;
-    struct TbRootMove *m = &rm->moves[i];
-
-    int wdl =  m->tbScore >  TB_VALUE_PAWN ?  2
-             : m->tbScore < -TB_VALUE_PAWN ? -2 : 0;
-
-    if (wdl == 0)
-      tmpScore[i] = 0;
-    else {
-
-      do_move(&pos1, pos, m->pv[0]);
-      Value v = -TB_probe_dtm(&pos1, -wdl, &success);
-      tmpScore[i] = wdl > 0 ? v - 1 : v + 1;
-      if (success == 0)
-        return 0;
-    }
-  }
-
-  for (unsigned i = 0; i < rm->size; i++) {
-    struct TbRootMove *m = &rm->moves[i];
-
-    m->tbScore = tmpScore[i];
-
-    m->tbRank = m->tbRank == 900 ? 1001 : m->tbScore;
-  }
-
-  return 1;
-}
-
-#if defined(__cplusplus) && __cplusplus >= 201703L
-[[maybe_unused]]
-#endif
-void tb_expand_mate(Pos *pos, struct TbRootMove *move, Value moveScore, unsigned cardinalityDTM)
-{
-  int success = 1, chk = 0;
-  Value v = moveScore, w = 0;
-  int wdl = v > 0 ? 2 : -2;
-
-  if (move->pvSize == TB_MAX_PLY)
-    return;
-
-  Pos root = *pos;
-
-  for (unsigned i = 0; i < move->pvSize; i++) {
-    v = v > 0 ? -v - 1 : -v + 1;
-    wdl = -wdl;
-    Pos pos0 = *pos;
-    do_move(pos, &pos0, move->pv[i]);
-  }
-
-  if (popcount(pos->white | pos->black) <= cardinalityDTM) {
-    while (v != -TB_VALUE_MATE && move->pvSize < TB_MAX_PLY) {
-      v = v > 0 ? -v - 1 : -v + 1;
-      wdl = -wdl;
-      TbMove moves[TB_MAX_MOVES];
-      TbMove *end = gen_legal(pos, moves);
-      TbMove *m = moves;
-      for (; m < end; m++) {
-        Pos pos1;
-        do_move(&pos1, pos, *m);
-        if (wdl < 0)
-          chk = probe_wdl(&pos1, &success);
-        w =  success && (wdl > 0 || chk < 0)
-           ? TB_probe_dtm(&pos1, wdl, &success)
-           : 0;
-        if (!success || v == w) break;
-      }
-      if (!success || v != w)
-        break;
-      move->pv[move->pvSize++] = *m;
-      Pos pos0 = *pos;
-      do_move(pos, &pos0, *m);
-    }
-  }
-
-  *pos = root;
-}
-
-static const int wdl_to_dtz[] =
-{
-    -1, -101, 0, 101, 1
-};
-
-static uint16_t probe_root(Pos *pos, int *score, unsigned *results)
-{
-    int success;
-    int dtz = probe_dtz(pos, &success);
-    if (!success)
-        return 0;
-
-    int16_t scores[MAX_MOVES];
-    uint16_t moves0[MAX_MOVES];
-    uint16_t *moves = moves0;
-    uint16_t *end = gen_moves(pos, moves);
-    size_t len = end - moves;
-    size_t num_draw = 0;
-    unsigned j = 0;
-    for (unsigned i = 0; i < len; i++)
-    {
-        Pos pos1;
-        if (!do_move(&pos1, pos, moves[i]))
-        {
-            scores[i] = SCORE_ILLEGAL;
-            continue;
-        }
-        int v = 0;
-
-        if (dtz > 0 && is_mate(&pos1))
-            v = 1;
-        else
-        {
-            if (pos1.rule50 != 0)
-            {
-                v = -probe_dtz(&pos1, &success);
-                if (v > 0)
-                    v++;
-                else if (v < 0)
-                    v--;
-            }
-            else
-            {
-                v = -probe_wdl(&pos1, &success);
-                v = wdl_to_dtz[v + 2];
-            }
-        }
-        num_draw += (v == 0);
-        if (!success)
-            return 0;
-        scores[i] = v;
-        if (results != NULL)
-        {
-            unsigned res = 0;
-            res = TB_SET_WDL(res, dtz_to_wdl(pos->rule50, v));
-            res = TB_SET_FROM(res, move_from(moves[i]));
-            res = TB_SET_TO(res, move_to(moves[i]));
-            res = TB_SET_PROMOTES(res, move_promotes(moves[i]));
-            res = TB_SET_EP(res, is_en_passant(pos, moves[i]));
-            res = TB_SET_DTZ(res, (v < 0? -v: v));
-            results[j++] = res;
-        }
-    }
-    if (results != NULL)
-        results[j++] = TB_RESULT_FAILED;
-    if (score != NULL)
-        *score = dtz;
-
-    if (dtz > 0)
-    {
-        int best = BEST_NONE;
-        uint16_t best_move = 0;
-        for (unsigned i = 0; i < len; i++)
-        {
-            int v = scores[i];
-            if (v == SCORE_ILLEGAL)
-                continue;
-            if (v > 0 && v < best)
-            {
-                best = v;
-                best_move = moves[i];
-            }
-        }
-        return (best == BEST_NONE? 0: best_move);
-    }
-    else if (dtz < 0)
-    {
-        int best = 0;
-        uint16_t best_move = 0;
-        for (unsigned i = 0; i < len; i++)
-        {
-            int v = scores[i];
-            if (v == SCORE_ILLEGAL)
-                continue;
-            if (v < best)
-            {
-                best = v;
-                best_move = moves[i];
-            }
-        }
-        return (best == 0? MOVE_CHECKMATE: best_move);
-    }
-    else
-    {
-
-        if (num_draw == 0)
-            return MOVE_STALEMATE;
-
-        size_t count = calc_key(pos, !pos->turn) % num_draw;
-        for (unsigned i = 0; i < len; i++)
-        {
-            int v = scores[i];
-            if (v == SCORE_ILLEGAL)
-                continue;
-            if (v == 0)
-            {
-                if (count == 0)
-                    return moves[i];
-                count--;
-            }
-        }
-        return 0;
-    }
-}
-
-#ifndef TB_NO_HELPER_API
-
-unsigned tb_pop_count(uint64_t bb)
-{
-    return popcount(bb);
-}
-
-unsigned tb_lsb(uint64_t bb)
-{
-    return lsb(bb);
-}
-
-uint64_t tb_pop_lsb(uint64_t bb)
-{
-    return poplsb(bb);
-}
-
-uint64_t tb_king_attacks(unsigned sq)
-{
-    return king_attacks(sq);
-}
-
-uint64_t tb_queen_attacks(unsigned sq, uint64_t occ)
-{
-    return queen_attacks(sq, occ);
-}
-
-uint64_t tb_rook_attacks(unsigned sq, uint64_t occ)
-{
-    return rook_attacks(sq, occ);
-}
-
-uint64_t tb_bishop_attacks(unsigned sq, uint64_t occ)
-{
-    return bishop_attacks(sq, occ);
-}
-
-uint64_t tb_knight_attacks(unsigned sq)
-{
-    return knight_attacks(sq);
-}
-
-uint64_t tb_pawn_attacks(unsigned sq, bool color)
-{
-    return pawn_attacks(sq, color);
-}
-
-#endif

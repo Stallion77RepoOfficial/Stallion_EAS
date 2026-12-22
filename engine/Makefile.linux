@@ -1,8 +1,6 @@
 EXE := stallion_eas_linux
 CXX := g++
-CXXFLAGS := -O3 -std=c++23 -ffast-math -pthread
-LDLIBS := -lm
-STRIP := strip
+# "make ARCH_FLAGS=" builds for older x86-64 CPUs without AVX2 and BMI2.
+ARCH_FLAGS := $(if $(filter x86_64,$(shell uname -m)),-march=x86-64-v3)
+LDFLAGS := -s
 include Makefile.rules
-.PHONY: linux
-linux: all

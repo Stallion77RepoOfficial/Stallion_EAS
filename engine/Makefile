@@ -1,25 +1,17 @@
-.DEFAULT_GOAL := build
-HOST_PLATFORM := $(if $(filter Darwin,$(shell uname -s)),mac,linux)
-.PHONY: build default all mac linux windows android clean asan debug
+# make [mac|linux|windows|android|all|asan|clean], by default for this computer.
+HOST := $(if $(filter Darwin,$(shell uname -s)),mac,linux)
+PLATFORMS := mac linux windows android
+.DEFAULT_GOAL := $(HOST)
+.PHONY: $(PLATFORMS) all asan clean
 
-build default: $(HOST_PLATFORM)
+$(PLATFORMS):
+	$(MAKE) -f Makefile.$@
 
-mac:
-	$(MAKE) -f Makefile.mac
+all: $(PLATFORMS)
 
-linux:
-	$(MAKE) -f Makefile.linux
-
-windows:
-	$(MAKE) -f Makefile.windows
-
-android:
-	$(MAKE) -f Makefile.android
-
-all: mac linux windows android
+asan:
+	$(MAKE) -f Makefile.$(HOST) asan
 
 clean:
-	$(MAKE) -f Makefile.clean all
-
-asan debug:
-	$(MAKE) -f Makefile.$(HOST_PLATFORM) asan
+	rm -rf $(foreach p,$(PLATFORMS),stallion_eas_$(p) stallion_eas_$(p)_asan stallion_eas_$(p)_asan.dSYM) \
+	  stallion_eas_windows.exe stallion_eas_windows_asan.exe

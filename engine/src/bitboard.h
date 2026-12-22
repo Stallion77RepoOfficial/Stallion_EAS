@@ -1,25 +1,9 @@
 #pragma once
 
 #include "defs.h"
-#include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstdint>
-#include <thread>
 #include <type_traits>
-#include <utility>
-
-enum Square : int {
-  a1, b1, c1, d1, e1, f1, g1, h1,
-  a2, b2, c2, d2, e2, f2, g2, h2,
-  a3, b3, c3, d3, e3, f3, g3, h3,
-  a4, b4, c4, d4, e4, f4, g4, h4,
-  a5, b5, c5, d5, e5, f5, g5, h5,
-  a6, b6, c6, d6, e6, f6, g6, h6,
-  a7, b7, c7, d7, e7, f7, g7, h7,
-  a8, b8, c8, d8, e8, f8, g8, h8,
-  SqNone
-};
 
 inline constexpr std::array<uint64_t, 8> Ranks{
     0x00000000000000FFULL, 0x000000000000FF00ULL,
@@ -97,32 +81,31 @@ inline constexpr std::array<uint64_t, 64> RookMagics{
   return __builtin_popcountll(mask);
 }
 
+// The mask must not be empty.
 [[nodiscard]] constexpr int get_lsb(uint64_t mask) noexcept {
-  return mask != 0ULL ? __builtin_ctzll(mask) : SqNone;
+  return __builtin_ctzll(mask);
 }
 
+// The mask must not be empty.
 inline int pop_lsb(uint64_t &mask) noexcept {
-  if (mask == 0ULL) return SqNone;
-  const int index = __builtin_ctzll(mask);
+  const int index = get_lsb(mask);
   mask &= mask - 1ULL;
   return index;
 }
 
-[[nodiscard]] inline uint64_t KNIGHT_ATK_SAFE(int sq) noexcept {
-  return is_valid_square(sq) ? KnightAttacks[static_cast<size_t>(sq)] : 0ULL;
+[[nodiscard]] inline uint64_t get_pawn_attacks(int side, int sq) noexcept {
+  return PawnAttacks[static_cast<size_t>(side)][static_cast<size_t>(sq)];
 }
 
-[[nodiscard]] inline uint64_t KING_ATK_SAFE(int sq) noexcept {
-  return is_valid_square(sq) ? KingAttacks[static_cast<size_t>(sq)] : 0ULL;
+[[nodiscard]] inline uint64_t get_knight_attacks(int sq) noexcept {
+  return KnightAttacks[static_cast<size_t>(sq)];
 }
 
-[[nodiscard]] inline uint64_t PAWN_ATK_SAFE(int side, int sq) noexcept {
-  if (!is_valid_square(sq)) [[unlikely]] return 0ULL;
-  return PawnAttacks[static_cast<size_t>(side & 1)][static_cast<size_t>(sq)];
+[[nodiscard]] inline uint64_t get_king_attacks(int sq) noexcept {
+  return KingAttacks[static_cast<size_t>(sq)];
 }
 
 [[nodiscard]] inline uint64_t get_bishop_attacks(int sq, uint64_t occ) noexcept {
-  if (!is_valid_square(sq)) [[unlikely]] return 0ULL;
   const size_t s = static_cast<size_t>(sq);
   // A 64-bit product shifted by 55 is below 512, the table width.
   static_assert(std::tuple_size_v<std::remove_reference_t<decltype(BishopAttacks[0])>> == (1u << (64 - 55)));
@@ -130,7 +113,6 @@ inline int pop_lsb(uint64_t &mask) noexcept {
 }
 
 [[nodiscard]] inline uint64_t get_rook_attacks(int sq, uint64_t occ) noexcept {
-  if (!is_valid_square(sq)) [[unlikely]] return 0ULL;
   const size_t s = static_cast<size_t>(sq);
   // A 64-bit product shifted by 52 is below 4096, the table width.
   static_assert(std::tuple_size_v<std::remove_reference_t<decltype(RookAttacks[0])>> == (1u << (64 - 52)));
@@ -182,7 +164,7 @@ inline void populate_magic_table(const std::array<uint64_t, 64> &masks,
                                  unsigned shift_bits, Table &table,
                                  const int (&df)[4],
                                  const int (&dr)[4]) noexcept {
-  for (int sq = a1; sq < SqNone; ++sq) {
+  for (int sq = 0; sq < 64; ++sq) {
     const uint64_t relevant_mask = masks[static_cast<size_t>(sq)];
     const int bit_count = pop_count(relevant_mask);
     const int subset_limit = 1 << bit_count;
@@ -206,7 +188,7 @@ inline void populate_leaper_tables() noexcept {
   }};
 
   PawnAttacks.fill({});
-  for (int sq = a1; sq < SqNone; ++sq) {
+  for (int sq = 0; sq < 64; ++sq) {
     const int f0 = get_file(sq);
     const int r0 = get_rank(sq);
 
@@ -233,11 +215,11 @@ inline void populate_leaper_tables() noexcept {
     }
     KnightAttacks[static_cast<size_t>(sq)] = knight_mask;
 
-    if (sq <= h7) {
+    if (r0 < 7) {
       if (f0 > 0) PawnAttacks[Colors::White][static_cast<size_t>(sq)] |= 1ULL << (sq + Directions::Northwest);
       if (f0 < 7) PawnAttacks[Colors::White][static_cast<size_t>(sq)] |= 1ULL << (sq + Directions::Northeast);
     }
-    if (sq >= a2) {
+    if (r0 > 0) {
       if (f0 > 0) PawnAttacks[Colors::Black][static_cast<size_t>(sq)] |= 1ULL << (sq + Directions::Southwest);
       if (f0 < 7) PawnAttacks[Colors::Black][static_cast<size_t>(sq)] |= 1ULL << (sq + Directions::Southeast);
     }
@@ -246,86 +228,91 @@ inline void populate_leaper_tables() noexcept {
 
 }  // namespace detail_bb
 
+// Square of the pawn that an en passant capture removes.
+[[nodiscard]] constexpr int ep_victim_square(const Position &pos, int ep_sq) noexcept {
+  return ep_sq + (pos.color == Colors::White ? Directions::South : Directions::North);
+}
+
+[[nodiscard]] constexpr int captured_piece_type(const Position &pos, Move move) noexcept {
+  if (extract_type(move) == MoveTypes::EnPassant) return PieceTypes::Pawn;
+  return get_piece_type(pos.board[extract_to(move)]);
+}
+
+[[nodiscard]] inline int get_king_pos(const Position &pos, int side_color) noexcept {
+  return get_lsb(pos.colors_bb[side_color] & pos.pieces_bb[PieceTypes::King]);
+}
+
+// Pawns of the side to move that attack the en passant square.
+[[nodiscard]] inline uint64_t ep_takers(const Position &pos) noexcept {
+  if (pos.ep_square == SquareNone) return 0ULL;
+  return get_pawn_attacks(pos.color ^ 1, pos.ep_square) & pos.colors_bb[pos.color] &
+         pos.pieces_bb[PieceTypes::Pawn];
+}
+
+[[nodiscard]] inline uint64_t diagonal_sliders(const Position &pos) noexcept {
+  return pos.pieces_bb[PieceTypes::Bishop] | pos.pieces_bb[PieceTypes::Queen];
+}
+
+[[nodiscard]] inline uint64_t straight_sliders(const Position &pos) noexcept {
+  return pos.pieces_bb[PieceTypes::Rook] | pos.pieces_bb[PieceTypes::Queen];
+}
+
+// Non-pawn pieces of both colors that attack a square for the given occupancy.
+[[nodiscard]] inline uint64_t piece_attackers(const Position &pos, int target_sq,
+                                              uint64_t occupied_mask) noexcept {
+  return (get_knight_attacks(target_sq) & pos.pieces_bb[PieceTypes::Knight]) |
+         (get_bishop_attacks(target_sq, occupied_mask) & diagonal_sliders(pos)) |
+         (get_rook_attacks(target_sq, occupied_mask) & straight_sliders(pos)) |
+         (get_king_attacks(target_sq) & pos.pieces_bb[PieceTypes::King]);
+}
+
+// Pawns of one color that attack a square.
+[[nodiscard]] inline uint64_t pawn_attackers(const Position &pos, int target_sq,
+                                             int attacker_side) noexcept {
+  return get_pawn_attacks(attacker_side ^ 1, target_sq) &
+         pos.pieces_bb[PieceTypes::Pawn] & pos.colors_bb[attacker_side];
+}
+
 [[nodiscard]] inline uint64_t attackers_to(const Position &pos, int target_sq,
                                            int attacker_side,
                                            uint64_t occupied_mask) noexcept {
-  if (!is_valid_square(target_sq) ||
-      (attacker_side != Colors::White && attacker_side != Colors::Black)) [[unlikely]] {
-    return 0ULL;
-  }
-  const uint64_t diag_pieces =
-      pos.pieces_bb[PieceTypes::Bishop] | pos.pieces_bb[PieceTypes::Queen];
-  const uint64_t orth_pieces =
-      pos.pieces_bb[PieceTypes::Rook] | pos.pieces_bb[PieceTypes::Queen];
-  const uint64_t hit_mask =
-      (PAWN_ATK_SAFE(attacker_side ^ 1, target_sq) & pos.pieces_bb[PieceTypes::Pawn]) |
-      (KNIGHT_ATK_SAFE(target_sq) & pos.pieces_bb[PieceTypes::Knight]) |
-      (get_bishop_attacks(target_sq, occupied_mask) & diag_pieces) |
-      (get_rook_attacks(target_sq, occupied_mask) & orth_pieces) |
-      (KING_ATK_SAFE(target_sq) & pos.pieces_bb[PieceTypes::King]);
-  return pos.colors_bb[static_cast<size_t>(attacker_side)] & hit_mask;
+  return pawn_attackers(pos, target_sq, attacker_side) |
+         (piece_attackers(pos, target_sq, occupied_mask) & pos.colors_bb[attacker_side]);
 }
 
-// All attackers of both colors on sq for the given occupancy.
 [[nodiscard]] inline uint64_t attackers_all(const Position &pos, int target_sq,
                                             uint64_t occupied_mask) noexcept {
-  if (!is_valid_square(target_sq)) return 0ULL;
-  const uint64_t diag_pieces =
-      pos.pieces_bb[PieceTypes::Bishop] | pos.pieces_bb[PieceTypes::Queen];
-  const uint64_t orth_pieces =
-      pos.pieces_bb[PieceTypes::Rook] | pos.pieces_bb[PieceTypes::Queen];
-  const uint64_t pawn_hits =
-      (PAWN_ATK_SAFE(Colors::White, target_sq) & pos.colors_bb[Colors::Black] &
-       pos.pieces_bb[PieceTypes::Pawn]) |
-      (PAWN_ATK_SAFE(Colors::Black, target_sq) & pos.colors_bb[Colors::White] &
-       pos.pieces_bb[PieceTypes::Pawn]);
-  return pawn_hits |
-         (KNIGHT_ATK_SAFE(target_sq) & pos.pieces_bb[PieceTypes::Knight]) |
-         (get_bishop_attacks(target_sq, occupied_mask) & diag_pieces) |
-         (get_rook_attacks(target_sq, occupied_mask) & orth_pieces) |
-         (KING_ATK_SAFE(target_sq) & pos.pieces_bb[PieceTypes::King]);
+  return pawn_attackers(pos, target_sq, Colors::White) |
+         pawn_attackers(pos, target_sq, Colors::Black) |
+         piece_attackers(pos, target_sq, occupied_mask);
 }
 
+// Whether the static exchange on the target square wins at least the threshold.
 [[nodiscard]] inline bool SEE(const Position &pos, Move encoded_move,
                               int threshold) noexcept {
   const int origin = extract_from(encoded_move);
   const int target = extract_to(encoded_move);
 
-  const int mover_code = pos.board[static_cast<size_t>(origin)];
-  if (mover_code == Pieces::Blank || get_color(mover_code) != pos.color) return false;
-
   const int kind = extract_type(encoded_move);
   if (kind == MoveTypes::Castling) return threshold <= 0;
 
-  const bool is_ep = (kind == MoveTypes::EnPassant);
   const bool is_promo = (kind == MoveTypes::Promotion);
-  const int placed_type = is_promo
-      ? (extract_promo(encoded_move) + PieceTypes::Knight)
-      : get_piece_type(mover_code);
-  const int captured_type = is_ep
-      ? static_cast<int>(PieceTypes::Pawn)
-      : get_piece_type(pos.board[static_cast<size_t>(target)]);
+  const int placed_type = is_promo ? PromoPieceTypes[extract_promo(encoded_move)]
+                                   : get_piece_type(pos.board[origin]);
 
-  int balance = SeeValues[static_cast<size_t>(captured_type)] - threshold;
-  if (is_promo) {
-    balance += SeeValues[static_cast<size_t>(placed_type)] - SeeValues[PieceTypes::Pawn];
-  }
+  int balance = SeeValues[captured_piece_type(pos, encoded_move)] - threshold;
+  if (is_promo) balance += SeeValues[placed_type] - SeeValues[PieceTypes::Pawn];
   if (balance < 0) return false;
 
-  balance -= SeeValues[static_cast<size_t>(placed_type)];
+  balance -= SeeValues[placed_type];
   if (balance >= 0) return true;
 
-  const uint64_t diag_pieces =
-      pos.pieces_bb[PieceTypes::Bishop] | pos.pieces_bb[PieceTypes::Queen];
-  const uint64_t orth_pieces =
-      pos.pieces_bb[PieceTypes::Rook] | pos.pieces_bb[PieceTypes::Queen];
+  const uint64_t diag_pieces = diagonal_sliders(pos);
+  const uint64_t orth_pieces = straight_sliders(pos);
 
   uint64_t occ =
       (pos.colors_bb[Colors::White] | pos.colors_bb[Colors::Black]) ^ (1ULL << origin);
-  if (is_ep) {
-    const int ep_victim = target + (pos.color != 0 ? Directions::North : Directions::South);
-    occ &= ~(1ULL << ep_victim);
-  }
+  if (kind == MoveTypes::EnPassant) occ ^= 1ULL << ep_victim_square(pos, target);
 
   uint64_t pending_attackers = attackers_all(pos, target, occ);
   int side = pos.color;
@@ -334,20 +321,12 @@ inline void populate_leaper_tables() noexcept {
     side ^= 1;
     pending_attackers &= occ;
 
-    const uint64_t side_attackers = pending_attackers & pos.colors_bb[static_cast<size_t>(side)];
+    const uint64_t side_attackers = pending_attackers & pos.colors_bb[side];
     if (side_attackers == 0ULL) return side != pos.color;
 
-    int least_type = PieceTypes::PieceNone;
-    for (int pt = PieceTypes::Pawn; pt <= PieceTypes::King; ++pt) {
-      const uint64_t candidates = side_attackers & pos.pieces_bb[static_cast<size_t>(pt)];
-      if (candidates == 0ULL) continue;
-      const int sq = get_lsb(candidates);
-      if (!is_valid_square(sq)) return false;
-      occ ^= 1ULL << sq;
-      least_type = pt;
-      break;
-    }
-    if (least_type == PieceTypes::PieceNone) return false;
+    int least_type = PieceTypes::Pawn;
+    while (!(side_attackers & pos.pieces_bb[least_type])) ++least_type;
+    occ ^= 1ULL << get_lsb(side_attackers & pos.pieces_bb[least_type]);
 
     if (least_type == PieceTypes::Pawn ||
         least_type == PieceTypes::Bishop ||
@@ -359,18 +338,17 @@ inline void populate_leaper_tables() noexcept {
     }
 
     if (least_type == PieceTypes::King &&
-        (attackers_all(pos, target, occ) & occ &
-         pos.colors_bb[static_cast<size_t>(side ^ 1)]) != 0ULL) {
+        (attackers_to(pos, target, side ^ 1, occ) & occ) != 0ULL) {
       return side != pos.color;
     }
 
-    balance = -balance - SeeValues[static_cast<size_t>(least_type)] - 1;
+    balance = -balance - SeeValues[least_type] - 1;
     if (balance >= 0) return side == pos.color;
   }
 }
 
 inline void init_bbs() noexcept {
-  for (int sq = a1; sq < SqNone; ++sq) {
+  for (int sq = 0; sq < 64; ++sq) {
     const uint64_t perimeter = ((Ranks[0] | Ranks[7]) & ~rank_bb(sq)) |
                                ((Files[0] | Files[7]) & ~file_bb(sq));
     BishopMasks[static_cast<size_t>(sq)] =
@@ -385,8 +363,8 @@ inline void init_bbs() noexcept {
                                   detail_bb::kOrthFile, detail_bb::kOrthRank);
   detail_bb::populate_leaper_tables();
 
-  for (int s1 = a1; s1 < SqNone; ++s1) {
-    for (int s2 = a1; s2 < SqNone; ++s2) {
+  for (int s1 = 0; s1 < 64; ++s1) {
+    for (int s2 = 0; s2 < 64; ++s2) {
       const uint64_t endpoints = (1ULL << s1) | (1ULL << s2);
       uint64_t span = 0ULL;
       if ((get_bishop_attacks(s1, 0ULL) & (1ULL << s2)) != 0ULL) {
@@ -402,21 +380,6 @@ inline void init_bbs() noexcept {
 // Attack tables are filled once during static initialization of any program
 // or library that includes this header, before any lookup can run.
 inline const bool BitboardsReady = (init_bbs(), true);
-
-inline void update_bb(Position &pos, int mover_code, int origin, int placed_code,
-                      int target, int captured_code, int victim_sq) noexcept {
-  const size_t side = get_color(static_cast<uint8_t>(mover_code));
-  const uint64_t toggle = (1ULL << origin) | (1ULL << target);
-  pos.colors_bb[side] ^= toggle;
-  pos.pieces_bb[static_cast<size_t>(get_piece_type(mover_code))] ^= (1ULL << origin);
-  pos.pieces_bb[static_cast<size_t>(get_piece_type(placed_code))] ^= (1ULL << target);
-
-  if (victim_sq != SquareNone) {
-    const uint64_t cap_bit = 1ULL << victim_sq;
-    pos.colors_bb[side ^ 1U] ^= cap_bit;
-    pos.pieces_bb[static_cast<size_t>(get_piece_type(captured_code))] ^= cap_bit;
-  }
-}
 
 [[nodiscard]] constexpr uint64_t shift_pawns(uint64_t pawns, int offset) noexcept {
   return offset >= 0 ? (pawns << offset) : (pawns >> (-offset));

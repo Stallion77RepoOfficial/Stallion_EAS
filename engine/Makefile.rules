@@ -1,18 +1,18 @@
-# Shared dependencies and recipes for the platform entry points.
-.DEFAULT_GOAL := all
-.PHONY: all asan debug
+# Flags, dependencies and recipes shared by the platform files.
+.DEFAULT_GOAL := $(EXE)
+.PHONY: asan
 SOURCES := src/stallion.cpp fathom/src/tbprobe.cpp net_embed.S
-HEADERS := $(wildcard src/*.h fathom/src/*.h)
-INCLUDED_SOURCES := fathom/src/tbchess.cpp
-NET := nets/stallion.nnue
+INPUTS := $(SOURCES) $(wildcard src/*.h fathom/src/*.h) fathom/src/tbchess.cpp \
+  nets/stallion.nnue $(MAKEFILE_LIST)
+CXXFLAGS := -std=c++23 -pthread
+RELEASE_FLAGS := -O3 -ffast-math -DNDEBUG -fvisibility=hidden -fvisibility-inlines-hidden
+ASAN_FLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 
-all: $(EXE)
-
-$(EXE): $(SOURCES) $(HEADERS) $(INCLUDED_SOURCES) $(NET) $(MAKEFILE_LIST)
+# Built under another name first, so that a failed build leaves the old engine.
+$(EXE): $(INPUTS)
 	@set -eu; engine_build="$@.tmp.$$$$"; trap 'rm -f "$$engine_build"' EXIT; \
-	$(CXX) -DNDEBUG $(CPPFLAGS) $(CXXFLAGS) $(ARCH_FLAGS) $(SOURCES) -o "$$engine_build" $(LDFLAGS) $(LDLIBS); \
-	if command -v $(STRIP) >/dev/null 2>&1; then $(STRIP) $(STRIP_FLAGS) "$$engine_build"; fi; \
+	$(CXX) $(CXXFLAGS) $(RELEASE_FLAGS) $(ARCH_FLAGS) $(SOURCES) -o "$$engine_build" $(LDFLAGS); \
 	mv -f "$$engine_build" "$@"
 
-asan debug:
-	$(CXX) $(CPPFLAGS) -std=c++23 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -pthread $(ARCH_FLAGS) $(SOURCES) -o $(basename $(EXE))_asan$(suffix $(EXE)) $(LDFLAGS) $(LDLIBS)
+asan:
+	$(CXX) $(CXXFLAGS) $(ASAN_FLAGS) $(ARCH_FLAGS) $(SOURCES) -o $(basename $(EXE))_asan$(suffix $(EXE))

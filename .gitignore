@@ -1,11 +1,7 @@
 .DS_Store
-/engine/stallion_eas_mac
-/engine/stallion_eas_windows.exe
-/engine/nets/*.promotion.lock
-/stockfish19/
 *.pt
+/engine/stallion_eas_*
+/engine/nets/*.promotion.lock
 /gpu/
+/stockfish19/
 /training/
-/.playwright-cli/
-/output/playwright/
-engine/stallion_eas_android

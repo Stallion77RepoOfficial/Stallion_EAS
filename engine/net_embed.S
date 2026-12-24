@@ -13,3 +13,6 @@
 NNUE_SYM(stallion_nnue):
     .incbin "nets/stallion.nnue"
 NNUE_SYM(stallion_nnue_end):
+#if defined(__ELF__)
+    .section .note.GNU-stack,"",%progbits  // the stack stays not executable
+#endif

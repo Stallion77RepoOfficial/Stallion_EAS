@@ -288,7 +288,7 @@ inline int32_t eval_deep_head(const int16_t *us, const int16_t *them,
                               size_t b) noexcept {
   alignas(64) uint8_t p[L2_INPUT_SIZE];
   constexpr size_t NChunks = L2_INPUT_SIZE / 4;
-  constexpr size_t HalfChunks = DEEP_SLICE / 4;
+  [[maybe_unused]] constexpr size_t HalfChunks = DEEP_SLICE / 4;
   static_assert(DEEP_SLICE % 32 == 0 && NChunks % 8 == 0 && L3_SIZE % 8 == 0);
   alignas(64) uint16_t nnz_idx[NChunks + 8];
   size_t nnz_cnt = 0;

@@ -4,4 +4,12 @@
 /engine/nets/*.promotion.lock
 /gpu/
 /stockfish19/
-/training/
+/training/.venv
+training/truba.slurm
+training/truba.Dockerfile
+training/stockfish
+training/libstallion_sbin.so
+training/runs/stallion-linux.tar.gz
+/training/suite/__pycache__
+/training/runs
+training/libbinpack_loader.so

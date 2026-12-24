@@ -1,0 +1,10 @@
+{
+  "source": "https://raw.githubusercontent.com/official-stockfish/books/master/8moves_v3.pgn.zip",
+  "source_zip_sha256": "7e1e9dd118b4bb97d8a8b5b8a790c86e21f8509d59a27d2883767d94477be02e",
+  "source_games": 34700,
+  "sample_seed": 202610134,
+  "unique_positions": 4000,
+  "epd_sha256": "e0bc13dff2869a9ea6e95ff8d4536918b9893910be6640de1e1a6989f11f7f5d",
+  "license": "CC0-1.0",
+  "format": "4 FEN fields followed by id opcode"
+}

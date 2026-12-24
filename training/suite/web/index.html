@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Stallion</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <a href="/" class="brand">Stallion</a>
+    <nav aria-label="Bölümler">
+      <button data-view="games">Oyun</button>
+      <button data-view="training">Eğitim</button>
+      <button data-view="network">Ağ</button>
+    </nav>
+    <span id="base-net-label" class="subtle mono"></span>
+  </header>
+
+  <main>
+    <div class="toolbar">
+      <label class="sr-only" for="run-select">Çalışma</label>
+      <select id="run-select"></select>
+      <span id="run-state" class="status-pill" hidden></span>
+      <span id="run-message" class="subtle"></span>
+      <button id="delete-run" class="quiet-danger" disabled>Sil</button>
+      <button id="delete-useless" hidden>Sonuçsuzları temizle</button>
+      <button id="delete-all" class="quiet-danger" hidden>Tümünü sıfırla</button>
+      <button id="stop-button" class="danger" hidden>Durdur</button>
+    </div>
+    <p id="run-error" class="error-message" role="alert" hidden></p>
+
+    <section id="games-view">
+      <div class="toolbar plain">
+        <label class="sr-only" for="game-mode">Oyun türü</label>
+        <select id="game-mode">
+          <option value="selfplay">Öğrenme oyunları</option>
+          <option value="match">Güç testi</option>
+        </select>
+        <label class="sr-only" for="game-select">Oyun</label>
+        <select id="game-select"></select>
+        <a id="pgn-link" class="button-link" hidden>PGN</a>
+        <button id="new-run-button" class="primary" disabled>Oyun başlat</button>
+      </div>
+      <p id="game-score" class="score-line"></p>
+
+      <div class="play-layout">
+        <div class="card">
+          <div class="heading">
+            <h1 id="board-title"></h1>
+            <span id="board-players" class="subtle"></span>
+          </div>
+          <div class="board-wrap"><img id="board" alt="" hidden></div>
+          <div class="board-controls">
+            <button id="first-move" aria-label="İlk konum">|‹</button>
+            <button id="previous-move" aria-label="Önceki hamle">‹</button>
+            <span id="move-counter" class="subtle mono"></span>
+            <button id="next-move" aria-label="Sonraki hamle">›</button>
+            <button id="last-move" aria-label="Son konum">›|</button>
+          </div>
+          <div id="move-list" class="move-list mono"></div>
+        </div>
+        <div class="game-data">
+          <article class="card">
+            <h2 id="evaluation-title">Değerlendirme</h2>
+            <div id="evaluation-chart" class="chart"></div>
+          </article>
+          <article class="card">
+            <h2>Arama hızı · NPS</h2>
+            <div id="speed-chart" class="chart"></div>
+          </article>
+          <article id="move-detail" class="move-detail card"></article>
+        </div>
+      </div>
+    </section>
+
+    <section id="training-view" hidden>
+      <div class="heading">
+        <h1>Eğitim</h1>
+        <div class="actions">
+          <button id="import-button">PGN aç</button>
+          <button id="train-button" class="primary" disabled>Hatalardan eğit</button>
+        </div>
+      </div>
+      <div class="training-layout">
+        <article class="card">
+          <div class="heading">
+            <h2>Kayıp</h2>
+            <p class="chart-legend"><span>Doğrulama</span><span>Eğitim</span></p>
+          </div>
+          <div id="loss-chart" class="chart"></div>
+          <p id="training-progress" class="subtle mono"></p>
+        </article>
+        <article class="card">
+          <div class="heading">
+            <h2 id="candidate-title"></h2>
+            <button id="promote-candidate" class="primary" hidden>Ana ağ yap</button>
+          </div>
+          <p id="dataset-summary" class="subtle mono"></p>
+          <p id="artifact-links" class="actions"></p>
+          <div id="power-result" class="power-result"></div>
+        </article>
+      </div>
+      <div class="heading">
+        <h2>Doğrulanmış hatalar</h2>
+        <div class="actions">
+          <span id="selection-summary" class="subtle mono"></span>
+          <button id="stage-errors" disabled>Hataları ayrıştır</button>
+        </div>
+      </div>
+      <div class="table-scroll card">
+        <table>
+          <thead>
+            <tr>
+              <th><span class="sr-only">Seç</span></th>
+              <th>Oyun / Hamle</th>
+              <th>Oynanan → Öğretmen</th>
+              <th>Kayıp</th>
+              <th>Durum</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="errors-table"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="network-view" hidden>
+      <div class="heading">
+        <h1>Ağ</h1>
+        <div class="actions">
+          <button id="promote-network" hidden>Bu adayı ana ağ yap</button>
+          <button id="undo-edit" disabled>Geri al</button>
+          <button id="save-edit" class="primary" disabled>Aday olarak kaydet</button>
+        </div>
+      </div>
+
+      <div class="toolbar card">
+        <label class="inline">Kaynak ağ <select id="network-model"></select></label>
+        <p id="network-layout" class="subtle mono"></p>
+      </div>
+
+      <form id="position-form" class="position-form">
+        <label>FEN <input id="network-fen" class="mono" autocomplete="off"></label>
+        <button type="button" id="use-position" disabled>Oyundan al</button>
+        <button type="submit">Hesapla</button>
+      </form>
+
+      <div class="card">
+        <div class="heading">
+          <div class="actions">
+            <h2>Kanallar</h2>
+            <label class="inline">Harita <select id="brain-map"></select></label>
+            <label class="inline">Yerleşim
+              <select id="brain-order">
+                <option value="index">Dosya sırası</option>
+                <option value="grouped">Haritaya göre sıralı</option>
+              </select>
+            </label>
+          </div>
+          <span id="position-score" class="subtle mono"></span>
+        </div>
+        <div id="brain-legend" class="brain-legend subtle mono"></div>
+        <div class="brain-wrap">
+          <canvas id="brain-canvas" tabindex="0" aria-label="Ağın kanalları ve seçili kanalın bağlantıları"></canvas>
+          <div id="brain-tooltip" class="brain-tooltip mono" hidden></div>
+        </div>
+      </div>
+
+      <div class="toolbar card">
+        <form id="channel-form" class="actions">
+          <label class="inline">Kanal <input id="channel-index" class="mono" type="number" min="0" required></label>
+          <button type="submit">Aç</button>
+        </form>
+        <span id="channel-facts" class="channel-facts subtle mono"></span>
+        <button id="clear-channel">Sıfırla</button>
+        <button id="channel-operation">Kanal işlemi</button>
+        <button id="remix-network">Zayıf kanalları karıştır</button>
+      </div>
+
+      <details open>
+        <summary>Ölçülmüş davranış</summary>
+        <form id="measure-form" class="actions">
+          <label class="inline">Konum <input name="positions" type="number" min="1" value="512" required></label>
+          <button id="measure-network" type="submit">Ölç</button>
+          <span id="measurement-summary" class="subtle mono"></span>
+        </form>
+        <div id="measured-profile" hidden>
+          <div id="behavior-metrics" class="behavior-metrics"></div>
+          <div class="table-scroll">
+            <table class="compact-table">
+              <thead><tr><th>Materyal grubu</th><th>Konum</th><th>Ort. |Δ CP|</th></tr></thead>
+              <tbody id="behavior-phases"></tbody>
+            </table>
+          </div>
+          <h2>Eşleştirilmiş konum ilişkileri</h2>
+          <div class="table-scroll">
+            <table class="compact-table">
+              <thead>
+                <tr>
+                  <th>Ölçülen özellik</th>
+                  <th>Aktivasyon yanıtı</th>
+                  <th>Aile · keşif / doğrulama</th>
+                  <th>Düzeltilmiş p</th>
+                  <th>Konumlar</th>
+                </tr>
+              </thead>
+              <tbody id="behavior-concepts"></tbody>
+            </table>
+          </div>
+          <h2>En büyük kapatma etkileri</h2>
+          <div class="table-scroll">
+            <table class="compact-table">
+              <thead><tr><th>Kaynak</th><th>Normal CP</th><th>Kanal kapalı CP</th><th>Fark</th><th></th></tr></thead>
+              <tbody id="behavior-examples"></tbody>
+            </table>
+          </div>
+        </div>
+        <form id="probe-form" class="actions">
+          <label class="inline">Düğüm <input id="probe-nodes" name="nodes" type="number" min="1" value="4000" required></label>
+          <button id="probe-channel" type="submit" disabled>Kanalın hamleye etkisini ölç</button>
+          <button id="measure-stages" type="button" disabled>Konumun aşamalarını ölç</button>
+        </form>
+        <div id="probe-result"></div>
+      </details>
+
+      <details id="stages-panel">
+        <summary>NNUE · QS · Arama</summary>
+        <div class="actions">
+          <label class="inline">Ölçüm <select id="stages-run"></select></label>
+          <label class="inline">Konum <select id="stages-case"></select></label>
+        </div>
+        <p id="stages-status" class="subtle mono"></p>
+        <div id="stages-result"></div>
+      </details>
+
+      <details>
+        <summary>Katsayı istatistikleri</summary>
+        <div class="columns three">
+          <article class="card">
+            <h2>Materyal ve perspektif ağırlıkları</h2>
+            <div id="profile-phases"></div>
+            <h2>Kare gruplarındaki giriş ağırlıkları</h2>
+            <div class="table-scroll">
+              <table class="compact-table">
+                <thead><tr><th>Bölge</th><th>+Toplam</th><th>−Toplam</th><th>Kare</th></tr></thead>
+                <tbody id="profile-zones"></tbody>
+              </table>
+            </div>
+            <h2>En ağır şah grupları</h2>
+            <div class="table-scroll">
+              <table class="compact-table">
+                <thead><tr><th>Grup</th><th>Şah kareleri</th><th>+Toplam</th><th>−Toplam</th><th></th></tr></thead>
+                <tbody id="profile-buckets"></tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card">
+            <h2>Taş girişlerinin ağırlık toplamları</h2>
+            <div class="table-scroll">
+              <table class="compact-table">
+                <thead>
+                  <tr><th>Taş</th><th>+Toplam</th><th>−Toplam</th><th>Min … maks</th><th>Dolu</th><th></th></tr>
+                </thead>
+                <tbody id="profile-pieces"></tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card">
+            <h2>En büyük pozitif ve negatif giriş ağırlıkları</h2>
+            <div class="table-scroll">
+              <table class="compact-table">
+                <thead><tr><th>Ağırlık</th><th>Şah grubu</th><th>Taş ve kare</th><th></th></tr></thead>
+                <tbody id="profile-features"></tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </details>
+
+      <details id="network-weights" open>
+        <summary>Bağlantı katsayıları</summary>
+        <div class="columns two">
+          <article class="card">
+            <h2>Çıkış bağlantıları · Materyal başlıkları</h2>
+            <div class="table-scroll">
+              <table class="weight-table">
+                <thead>
+                  <tr>
+                    <th>Başlık</th>
+                    <th>Taş</th>
+                    <th>Sırası gelen</th>
+                    <th>Rakip</th>
+                    <th>Derin başlık |w|</th>
+                    <th>Çıkış bias</th>
+                  </tr>
+                </thead>
+                <tbody id="output-table"></tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card">
+            <div class="heading">
+              <h2>Giriş bağlantıları (64 kare)</h2>
+              <label class="inline">Bias <input id="channel-bias" class="mono" type="number" step="1"></label>
+            </div>
+            <div class="form-grid">
+              <label>Şah grubu <select id="input-bucket"></select></label>
+              <label>Taş <select id="input-piece"></select></label>
+            </div>
+            <div class="heading">
+              <span id="slice-summary" class="subtle mono"></span>
+              <div class="actions small">
+                <button data-shift="4">+4</button>
+                <button data-shift="-4">−4</button>
+                <button data-scale="120">×1,2</button>
+                <button data-scale="80">×0,8</button>
+                <button data-scale="0" class="quiet-danger">Dilimi sıfırla</button>
+              </div>
+            </div>
+            <div id="input-grid" class="input-grid mono"></div>
+            <div id="position-detail" hidden>
+              <h2>Konum hesabı</h2>
+              <p id="activation-values" class="mono"></p>
+              <div class="table-scroll">
+                <table class="compact-table">
+                  <thead><tr><th>Perspektif</th><th>Etkin giriş</th><th>Katsayı</th></tr></thead>
+                  <tbody id="active-inputs"></tbody>
+                </table>
+              </div>
+            </div>
+          </article>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <dialog id="run-dialog">
+    <form id="run-form">
+      <div class="heading">
+        <h2>Oyun başlat</h2>
+        <button type="button" class="close-dialog" aria-label="Kapat">×</button>
+      </div>
+      <div class="dialog-body">
+        <label>Oyun türü
+          <select id="start-kind">
+            <option value="selfplay">Öğrenme oyunları</option>
+            <option value="match">Ağ karşılaştırması</option>
+          </select>
+        </label>
+        <fieldset id="start-learning">
+          <label>Ağ <select id="start-network" name="model_run_id"></select></label>
+          <div class="form-grid">
+            <label>Oyun <input name="games" type="number" min="1" required></label>
+            <label>Düğüm / hamle <input name="nodes" type="number" min="1" required></label>
+          </div>
+          <label class="check"><input name="auto_train" type="checkbox">Oyunlardan sonra hatalardan eğit</label>
+          <label class="check"><input name="auto_compare" type="checkbox">Farklı bir aday oluşursa güç testi yap</label>
+          <details>
+            <summary>Güç testi ayarları</summary>
+            <div data-template="match-settings"></div>
+          </details>
+          <details>
+            <summary>Diğer ayarlar</summary>
+            <div class="form-grid">
+              <label>Öğretmen tarama düğümü <input name="screen_nodes" type="number" min="1" required></label>
+              <label>Doğrulama düğümü <input name="confirm_nodes" type="number" min="1" required></label>
+              <label>Stallion tanı düğümü <input name="diagnostic_nodes" type="number" min="1" required></label>
+              <label>Oyun başına yarım hamle <input name="max_plies" type="number" min="1" required></label>
+              <label>En küçük puan kaybı <input name="min_loss" type="number" step="any" required></label>
+            </div>
+            <div data-template="training-settings"></div>
+          </details>
+        </fieldset>
+        <fieldset id="start-match" hidden disabled>
+          <label>Aday / taban ağ <select id="start-candidate" required></select></label>
+          <div data-template="match-settings"></div>
+        </fieldset>
+      </div>
+      <div class="dialog-actions"><button class="primary" type="submit">Başlat</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="train-dialog">
+    <form id="train-form">
+      <div class="heading">
+        <h2>Hatalardan eğit</h2>
+        <button type="button" class="close-dialog" aria-label="Kapat">×</button>
+      </div>
+      <div class="dialog-body">
+        <div data-template="training-settings"></div>
+        <label class="check"><input name="auto_compare" type="checkbox">Farklı bir aday oluşursa güç testi yap</label>
+        <details>
+          <summary>Güç testi ayarları</summary>
+          <div data-template="match-settings"></div>
+        </details>
+      </div>
+      <div class="dialog-actions"><button class="primary" type="submit">Eğitimi başlat</button></div>
+    </form>
+  </dialog>
+
+  <template id="training-settings">
+    <div class="form-grid">
+      <label>Epoch <input name="epochs" type="number" min="1" required></label>
+      <label>Batch <input name="batch_size" type="number" min="1" required></label>
+      <label>Giriş öğrenme oranı <input name="lr" type="number" step="any" required></label>
+      <label>Çıkış öğrenme oranı <input name="head_lr" type="number" step="any" required></label>
+      <label>Koruma / öğretmen oranı <input name="replay_ratio" type="number" min="1" required></label>
+      <label>Tohum <input name="seed" type="number" min="0" required></label>
+    </div>
+  </template>
+
+  <template id="match-settings">
+    <div class="form-grid">
+      <label>Oyun <input name="match_games" type="number" min="2" step="2" required></label>
+      <label>Tür
+        <select name="match_mode">
+          <option value="time">Eşit süre</option>
+          <option value="nodes">Eşit düğüm</option>
+        </select>
+      </label>
+      <label>Süre <input name="tc" required></label>
+      <label>Düğüm / hamle <input name="match_nodes" type="number" min="1" required></label>
+      <label>Eşzamanlı oyun <input name="concurrency" type="number" min="1" required></label>
+      <label class="check"><input name="sprt" type="checkbox">SPRT ile erken bitir</label>
+    </div>
+  </template>
+
+  <dialog id="import-dialog">
+    <form id="import-form">
+      <div class="heading">
+        <h2>PGN aç</h2>
+        <button type="button" class="close-dialog" aria-label="Kapat">×</button>
+      </div>
+      <div class="dialog-body">
+        <label>Dosya <input id="pgn-file" type="file" accept=".pgn"></label>
+        <label>PGN <textarea name="pgn" class="mono" rows="9" required></textarea></label>
+      </div>
+      <div class="dialog-actions"><button class="primary" type="submit">Kontrol et</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="channel-dialog">
+    <form id="operation-form">
+      <div class="heading">
+        <h2>Kanal işlemi</h2>
+        <button type="button" class="close-dialog" aria-label="Kapat">×</button>
+      </div>
+      <div class="dialog-body">
+        <label>İşlem
+          <select name="kind">
+            <option value="split">Böl</option>
+            <option value="copy">Kopyala</option>
+            <option value="swap">Yer değiştir</option>
+            <option value="merge">Aynı kanalları birleştir</option>
+          </select>
+        </label>
+        <div class="form-grid">
+          <label>Kaynak kanal <input name="source" type="number" min="0" required></label>
+          <label>Hedef kanal <input name="target" type="number" min="0" required></label>
+        </div>
+      </div>
+      <div class="dialog-actions"><button class="primary" type="submit">Taslağa uygula</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="remix-dialog">
+    <form id="remix-form">
+      <div class="heading">
+        <h2>Zayıf kanalları karıştır</h2>
+        <button type="button" class="close-dialog" aria-label="Kapat">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <label>En çok çıkış bağlantısı <input name="max_outputs" type="number" min="0" max="16" value="6" required></label>
+          <label>Karışım oranı (%) <input name="share" type="number" min="1" max="90" value="25" required></label>
+          <label>Gürültü (±) <input name="noise" type="number" min="0" max="16" value="1" required></label>
+          <label>Tohum <input name="seed" type="number" min="0" value="42" required></label>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="random-seed">Rastgele tohum</button>
+        <button class="primary" type="submit">Taslağa uygula</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="alert" hidden></div>
+</body>
+</html>

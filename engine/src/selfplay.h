@@ -99,6 +99,7 @@ inline std::vector<std::string> read_lines(const std::string &path) {
 
 struct Game {
   std::vector<PackedPosition> records;
+  std::vector<size_t> random;  // records after which a random move was played
   int result = -1;  // label for White, or -1 if the game was not finished
   const char *reason = "";
 };
@@ -167,6 +168,7 @@ inline Game play_game(const Options &options, const std::vector<std::string> &bo
     }
     const bool random_move =
         std::generate_canonical<double, 53>(rng) < options.random_chance;
+    if (random_move && !game.records.empty()) game.random.push_back(game.records.size() - 1);
     record_and_make_move(pos, ti, random_move ? legal[rng() % count] : ti.best_moves[0]);
   }
 }
@@ -175,7 +177,8 @@ inline Game play_game(const Options &options, const std::vector<std::string> &bo
 
 // Writes the positions of games of the engine against itself, searched exactly as
 // in UCI games, and reports the totals as JSON. The .games file names the seed,
-// first record, record count, result and end of every game.
+// first record, record count, result and end of every game, and the records of
+// that game, counted from 0, after which a random move was played.
 inline int selfplay(const std::vector<std::string> &args) {
   using namespace detail_selfplay;
   try {
@@ -215,7 +218,9 @@ inline int selfplay(const std::vector<std::string> &args) {
       dataset.write(reinterpret_cast<const char *>(game.records.data()),
                     static_cast<std::streamsize>(game.records.size() * sizeof(PackedPosition)));
       index << seed << ' ' << totals.positions << ' ' << game.records.size() << ' '
-            << game.result << ' ' << game.reason << '\n';
+            << game.result << ' ' << game.reason;
+      for (const size_t record : game.random) index << ' ' << record;
+      index << '\n';
       totals.positions += game.records.size();
       ++totals.completed;
     }
